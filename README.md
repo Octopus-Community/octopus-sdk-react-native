@@ -2,7 +2,7 @@
 
 [![npm package](https://img.shields.io/npm/v/@octopus-community/react-native.svg)](https://www.npmjs.com/package/@octopus-community/react-native)
 [![Platforms](https://img.shields.io/badge/platforms-Android_7.0%2B_%7C_iOS_15.1%2B-lightgrey)](#requirements)
-[![Android SDK](https://img.shields.io/badge/Android_SDK-1.16.0-34a853?logo=android&logoColor=white)](https://github.com/Octopus-Community/octopus-sdk-android)
+[![Android SDK](https://img.shields.io/badge/Android_SDK-1.16.1-34a853?logo=android&logoColor=white)](https://github.com/Octopus-Community/octopus-sdk-android)
 [![iOS SDK](https://img.shields.io/badge/iOS_SDK-1.16.0-f05138?logo=apple&logoColor=white)](https://github.com/Octopus-Community/octopus-sdk-swift)
 [![License](https://img.shields.io/badge/license-Octopus_SDK_License-lightgrey)](LICENSE.md)
 
@@ -31,7 +31,7 @@ and [iOS](https://github.com/Octopus-Community/octopus-sdk-swift) SDKs behind on
 
 | React Native version(s) | Android       | iOS   | Old arch | New arch      | Octopus native SDK          |
 | ----------------------- | ------------- | ----- | -------- | ------------- | --------------------------- |
-| v0.81.x (tested 0.81.4) | 7.0+ (API 24) | 15.1+ | ✅       | Interop layer | Android 1.16.0 · iOS 1.16.0 |
+| v0.81.x (tested 0.81.4) | 7.0+ (API 24) | 15.1+ | ✅       | Interop layer | Android 1.16.1 · iOS 1.16.0 |
 
 * Older React Native versions (e.g. v0.78+) may work but are untested
 * New architecture is supported via the React Native interoperability layer
@@ -119,6 +119,14 @@ To connect your users, register the host login callback and a backend token prov
 your backend ([how](https://doc.octopuscommunity.com/backend/sso)), and `connectUser` rejections
 must be handled ([error codes](./docs/integration-guide.md#handling-a-refused-connection)).
 
+Register `useUserTokenProvider` or `addUserTokenRequestListener` **before** calling
+`connectUser`: a token request emitted while nothing is listening is dropped. An unanswered
+token request fails after a fixed **60 s**; this timeout is not configurable.
+
+On iOS, when nothing is connected yet, the native SDK can fall back to an anonymous
+connection after the timeout and resolve `connectUser` instead of rejecting with
+`TOKEN_REQUEST_TIMEOUT`. A resolved promise does not guarantee that your user is authenticated.
+
 Initialization also accepts optional `theme`, `ui`, `topAppBar`, `apiServer`, and
 `appManagedAudioSession` settings; see [`InitializeParams`](./docs/api/interfaces/InitializeParams.md).
 `appManagedAudioSession` defaults to `false` and has no effect on Android. On iOS, set it to
@@ -205,6 +213,22 @@ with the form in the Octopus Developer Guide. Left unset, `OCTOPUS_API_HOST` poi
 the Octopus demo backend; a key issued for production needs `OCTOPUS_API_HOST=api.8pus.io`. The
 [example README](./example/README.md) covers the other variables and the first iOS run
 (`bundle install`).
+
+## Reading this SDK with an AI assistant
+
+The React Native SDK sources are public, and every file has an absolute URL your coding assistant
+can open, including assistants that only follow links they have already seen (claude.ai,
+ChatGPT):
+
+- [Source index for this SDK](https://doc.octopuscommunity.com/source-index/react-native.md) — entry
+  points first, then one page per directory with a plain-text URL for every source file, pinned
+  to the latest indexed release.
+- [Documentation index](https://doc.octopuscommunity.com/llms.txt) — every guide page as Markdown.
+
+Paste one of these URLs into the conversation to point the assistant at the code. Assistants with a
+shell (Claude Code, Codex, Cursor, Copilot) can also clone this repository or read the package
+sources on your machine: `node_modules/@octopus-community/react-native/` (TypeScript in `src/`,
+native bridges in `android/` and `ios/`).
 
 ## Links
 

@@ -28,7 +28,7 @@ class OctopusUIManager {
   /// the SDK's own controllers, the host app's appearance is untouched.
   private var forcedInterfaceStyle: UIUserInterfaceStyle = .unspecified
 
-  func setForcedInterfaceStyle(_ style: UIUserInterfaceStyle) {
+  @MainActor func setForcedInterfaceStyle(_ style: UIUserInterfaceStyle) {
     forcedInterfaceStyle = style
     OctopusInterfaceStyleStore.shared.colorScheme = style.forcedColorScheme
     presentedViewController?.overrideUserInterfaceStyle = style
@@ -37,13 +37,14 @@ class OctopusUIManager {
     }
   }
 
-  func openUI(
+  @MainActor func openUI(
     octopus: OctopusSDK,
     theme: OctopusUI.OctopusTheme?,
     logoSource: [String: Any]?,
     iconSources: [String: OctopusIconSource]? = nil,
     fontConfiguration: [String: Any]?,
     uiConfiguration: OctopusUIConfiguration?,
+    applyInterception: @escaping () -> Void,
     notificationUserInfo: [AnyHashable: Any]? = nil,
     topAppBar: OctopusTopAppBarConfig? = nil,
     initialScreen: BridgeInitialScreen = .home(.mainFeed),
@@ -55,16 +56,19 @@ class OctopusUIManager {
       throw NSError(domain: "OPEN_UI_ERROR", code: 0, userInfo: [NSLocalizedDescriptionKey: "Could not find presenting view controller"])
     }
 
+    applyInterception()
+
     // Create custom theme with font configuration
     let customTheme = createCustomTheme(baseTheme: theme, fontConfiguration: fontConfiguration)
     let bottomSafeAreaInset = uiConfiguration?.bottomSafeAreaInset
     let initialTheme = (theme != nil || fontConfiguration != nil) ? customTheme : nil
 
-    let hostingController = UIHostingController(
+    let hostingController = OctopusHostingController(
       rootView: OctopusThemedRoot {
         makeHomeScreenView(octopus: octopus, theme: initialTheme, bottomSafeAreaInset: bottomSafeAreaInset, notificationUserInfo: notificationUserInfo, topAppBar: topAppBar, initialScreen: initialScreen, navigationMode: navigationMode, navBarLeadingAction: navBarLeadingAction)
       }
     )
+    hostingController.onAppear = applyInterception
     hostingController.modalPresentationStyle = .fullScreen
     hostingController.overrideUserInterfaceStyle = forcedInterfaceStyle
 
@@ -271,7 +275,7 @@ class OctopusUIManager {
     return UIImage(named: nameWithoutExtension)
   }
 
-  func closeUI(completion: @escaping () -> Void = {}) throws {
+  @MainActor func closeUI(animated: Bool = true, completion: @escaping () -> Void = {}) throws {
     guard let presentedVC = presentedViewController else {
       throw NSError(domain: "CLOSE_UI_ERROR", code: 0, userInfo: [NSLocalizedDescriptionKey: "No UI is currently presented"])
     }
@@ -283,19 +287,27 @@ class OctopusUIManager {
       return
     }
     closeUICompletions[controllerID] = [completion]
-    dismissFullscreenUI(presentedVC)
+    dismissFullscreenUI(presentedVC, animated: animated)
   }
 
-  private func dismissFullscreenUI(_ presentedVC: UIViewController) {
+  @MainActor private func dismissFullscreenUI(
+    _ presentedVC: UIViewController,
+    animated: Bool,
+    deadline: DispatchTime? = nil
+  ) {
     // cleanup() may already have settled this request while we were waiting.
     guard closeUICompletions[ObjectIdentifier(presentedVC)] != nil else { return }
+    // stop() resolves only from these completions, and it holds the session queue until then,
+    // so a request UIKit drops must still settle: give the whole close a bounded budget.
+    let deadline = deadline ?? .now() + Self.closeUIBudget
 
-    if presentedVC.isBeingDismissed {
-      // The SDK's default back arrow can dismiss without going through closeUI.
-      // Wait until UIKit finishes before attempting another dismissal. Checking
-      // again also handles a cancelled transition and a missing coordinator.
+    if presentedVC.isBeingDismissed || presentedVC.isBeingPresented, DispatchTime.now() < deadline {
+      // The SDK's default back arrow can dismiss without going through closeUI, and openUI's own
+      // presentation may still be animating. UIKit ignores a dismiss issued during either
+      // transition and never calls its completion, so wait for it to finish. Checking again also
+      // handles a cancelled transition and a missing coordinator.
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-        self.dismissFullscreenUI(presentedVC)
+        self.dismissFullscreenUI(presentedVC, animated: animated, deadline: deadline)
       }
       return
     }
@@ -305,12 +317,28 @@ class OctopusUIManager {
       return
     }
     // Dismiss from the parent so Octopus and any sheet it presented both close.
-    presenter.dismiss(animated: true) {
+    presenter.dismiss(animated: animated) {
       self.completeCloseUI(presentedVC)
+    }
+    // Watchdog for a dismiss UIKit refused without calling its completion: settle once the
+    // controller is gone, retry while the budget lasts, then settle anyway rather than leave
+    // stop() and every queued lifecycle call waiting.
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeUIWatchdogDelay) {
+      guard self.closeUICompletions[ObjectIdentifier(presentedVC)] != nil else { return }
+      if presentedVC.presentingViewController != nil, DispatchTime.now() < deadline {
+        self.dismissFullscreenUI(presentedVC, animated: animated, deadline: deadline)
+      } else {
+        self.completeCloseUI(presentedVC)
+      }
     }
   }
 
-  private func completeCloseUI(_ presentedVC: UIViewController) {
+  /// Upper bound for one closeUI/cleanup request, transitions and retries included.
+  private static let closeUIBudget: DispatchTimeInterval = .seconds(5)
+  /// Longer than a standard dismissal animation, so a normal close settles from its completion.
+  private static let closeUIWatchdogDelay: DispatchTimeInterval = .seconds(1)
+
+  @MainActor private func completeCloseUI(_ presentedVC: UIViewController) {
     if presentedViewController === presentedVC {
       presentedViewController = nil
     }
@@ -318,31 +346,29 @@ class OctopusUIManager {
     completions.forEach { $0() }
   }
 
-  func cleanup() {
-    if let presentedVC = presentedViewController, !presentedVC.isBeingDismissed {
-      presentedVC.presentingViewController?.dismiss(animated: false, completion: nil)
+  @MainActor func cleanup(completion: @escaping () -> Void) {
+    do {
+      try closeUI(animated: false, completion: completion)
+    } catch {
+      // There is no fullscreen presentation to dismiss.
+      completion()
     }
-    presentedViewController = nil
-    let completions = closeUICompletions.values.flatMap { $0 }
-    closeUICompletions.removeAll()
-    completions.forEach { $0() }
   }
 
   /// Embeds the Octopus UI into the given container view (for use in ViewManager / non-fullscreen).
-  /// Caller is responsible for setting octopus.set(onNavigateToURLCallback:) when interceptUrls is true.
   ///
   /// `initialScreen` is the screen the embedded view mounts on, already decoded by the caller
   /// (the `initialScreen` prop of `OctopusUIView`) — `.home(.mainFeed)` is the default and what
   /// every pre-existing caller gets.
-  func addEmbeddedView(
-    to containerView: UIView,
+  @MainActor func addEmbeddedView(
+    to container: OctopusEmbeddedContainerView,
     octopus: OctopusSDK,
     theme: OctopusUI.OctopusTheme?,
     logoSource: [String: Any]?,
     iconSources: [String: OctopusIconSource]? = nil,
     fontConfiguration: [String: Any]?,
     uiConfiguration: OctopusUIConfiguration?,
-    interceptUrls: Bool,
+    applyInterception: @escaping () -> Void,
     notificationUserInfo: [AnyHashable: Any]? = nil,
     topAppBar: OctopusTopAppBarConfig? = nil,
     initialScreen: BridgeInitialScreen = .home(.mainFeed),
@@ -350,6 +376,14 @@ class OctopusUIManager {
     navigationMode: OctopusNavigationMode = .automatic,
     navBarLeadingAction: OctopusNavBarLeadingAction? = nil
   ) {
+    // A host can opt out of UIKit's automatic child appearance forwarding.
+    // Mounts still apply their policy, except while fullscreen owns the callbacks.
+    let activateEmbedded = { [weak self] in
+      if let fullscreen = self?.presentedViewController,
+         fullscreen.viewIfLoaded?.window != nil, !fullscreen.isBeingDismissed { return }
+      applyInterception()
+    }
+    container.onAttach = activateEmbedded
     let customTheme = createCustomTheme(baseTheme: theme, fontConfiguration: fontConfiguration)
     let requestedBottomInset = uiConfiguration?.bottomSafeAreaInset
     let initialTheme = (theme != nil || fontConfiguration != nil) ? customTheme : nil
@@ -380,15 +414,14 @@ class OctopusUIManager {
     // later remounts on the home screen finds an already-converged value.
     let bottomSafeAreaInset = requestedBottomInset ?? Self.embeddedDefaultBottomInset
     let bottomInsetStore: OctopusBottomInsetStore? = {
-      guard let container = containerView as? OctopusEmbeddedContainerView,
-            let requested = requestedBottomInset,
+      guard let requested = requestedBottomInset,
             requested > 0
       else { return nil }
       container.startNormalizingBottomInset(totalRequested: requested)
       return container.bottomInsetStore
     }()
 
-    let hostingController = OctopusEmbeddedHostingController(
+    let hostingController = OctopusHostingController(
       rootView: OctopusThemedRoot {
         makeHomeScreenView(octopus: octopus, theme: initialTheme, bottomSafeAreaInset: bottomSafeAreaInset, bottomInsetStore: bottomInsetStore, notificationUserInfo: notificationUserInfo, topAppBar: topAppBar, initialScreen: initialScreen, navigationMode: navigationMode, navBarLeadingAction: navBarLeadingAction)
       }
@@ -400,19 +433,8 @@ class OctopusUIManager {
     hostingController.overrideUserInterfaceStyle = forcedInterfaceStyle
     embeddedHostingControllers.add(hostingController)
     hostingController.view.backgroundColor = .clear
-    containerView.addSubview(hostingController.view)
-    hostingController.view.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-      hostingController.view.topAnchor.constraint(equalTo: containerView.topAnchor),
-      hostingController.view.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-      hostingController.view.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-      hostingController.view.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-    ])
-
-    if let parentVC = containerView.findViewController() {
-      parentVC.addChild(hostingController)
-      hostingController.didMove(toParent: parentVC)
-    }
+    hostingController.onAppear = activateEmbedded
+    container.attachHostingController(hostingController)
 
     let hasAssets = hasAssetOverrides(logoSource: logoSource, iconSources: iconSources)
     if let _ = theme, hasAssets {
@@ -777,7 +799,16 @@ extension UIUserInterfaceStyle {
 ///
 /// Without a host exit nothing changes: the SDK keeps its own "Close" button, which is then
 /// the only way out of a host modal.
-final class OctopusEmbeddedHostingController<Content: View>: UIHostingController<Content> {
+final class OctopusHostingController<Content: View>: UIHostingController<Content> {
+  // The native SDK shares one set of navigation callbacks across all its screens.
+  // UIKit forwards appearances both for closeUI() and for the SDK's own dismiss.
+  var onAppear: (() -> Void)?
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    onAppear?()
+  }
+
   /// Hides the host's presentation and navigation context from SwiftUI. Set once, before the
   /// view joins the hierarchy.
   var isolatesHostPresentation = false

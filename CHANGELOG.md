@@ -1,5 +1,19 @@
 # @octopus-community/react-native
 
+## 1.16.1
+
+### Patch Changes
+
+- c7a013d: Android: bump the native SDK to 1.16.1. With a locale set through `overrideDefaultLocale`, opening the community no longer emits a `sessionStopped` SDK event followed by a second `sessionStarted`, and applying or changing the locale while the community is displayed keeps the screen's state.
+- daf5d9b: Document where an AI coding assistant finds the public SDK sources: the per-platform source index on doc.octopuscommunity.com, the doc `llms.txt`, and the package copy in `node_modules`.
+- c0bfece: Document the fixed, non-configurable 60 s SSO token-request timeout, the requirement to register a token provider before `connectUser`, and the iOS anonymous fallback that can resolve the promise after the timeout.
+- a97202c: Await logout on iOS and prevent an earlier sign-in from reconnecting the user. Remove cached inline avatars on Android after logout or profile replacement, while keeping the stored avatar available across restarts. On both platforms, an open editor can immediately proceed unsigned after its signing listener is removed.
+- b37e265: The iOS example builds with Xcode 27: pod targets that still declare a deployment target below the app's minimum are raised to it. Sample only.
+- a97202c: Reconnect member and post listeners when switching communities on both platforms. Keep iOS subscriptions active after a failed reinitialization. On Android, reject member observations while stopped and release event registrations when the React runtime is destroyed.
+- fb24945: Reject Android notification badge refreshes with `UPDATE_ERROR` when the native SDK reports a failure.
+- a97202c: On iOS, retain embedded navigation when returning from fullscreen, restore the visible screen's link and profile tap handlers, and finish fullscreen dismissal before resolving `stop()`. On Android, limit the memory retained by theme images and resize remote logos and icons for their display slots.
+- a97202c: Clear profile, group and connection state after stopping the SDK. Replay the current community's state to listeners added after a community switch.
+
 ## 1.16.0
 
 ### Minor Changes

@@ -154,7 +154,7 @@ describe('iOS closeUI native completion', () => {
     expect(
       blockBody(
         dismiss,
-        /presenter\s*\.\s*dismiss\s*\(\s*animated\s*:\s*true\s*\)/
+        /presenter\s*\.\s*dismiss\s*\(\s*animated\s*:\s*animated\s*\)/
       )
     ).toMatch(/\bcompleteCloseUI\s*\(\s*presentedVC\s*\)/);
     expect(dismiss).not.toMatch(/presentedVC\s*\.\s*dismiss\s*\(/);
@@ -262,7 +262,13 @@ describe('iOS closeUI native completion', () => {
     );
     expect(
       blockBody(waiting, /DispatchQueue\s*\.\s*main\s*\.\s*asyncAfter/)
-    ).toMatch(/\bdismissFullscreenUI\s*\(\s*presentedVC\s*\)/);
+    ).toMatch(
+      /\bdismissFullscreenUI\s*\(\s*presentedVC\s*,\s*animated\s*:\s*animated\s*,\s*deadline\s*:\s*deadline\s*\)/
+    );
+    // openUI's own presentation can still be animating: UIKit drops a dismiss issued then.
+    expect(dismiss).toMatch(
+      /presentedVC\s*\.\s*isBeingDismissed\s*\|\|\s*presentedVC\s*\.\s*isBeingPresented/
+    );
     expect(waiting).toMatch(/\breturn\s*;?$/);
     expect(waiting).not.toMatch(/completeCloseUI|\.\s*dismiss\s*\(/);
     expect(dismiss.indexOf(waiting)).toBeLessThan(
@@ -276,29 +282,37 @@ describe('iOS closeUI native completion', () => {
     ).toMatch(/\bcompleteCloseUI\s*\(\s*presentedVC\s*\)\s*;?\s*return\s*;?$/);
   });
 
-  it('settles every pending close request during cleanup and stops delayed work', () => {
+  it('settles a dismissal UIKit refused instead of waiting forever', () => {
+    // stop() resolves from these completions while it holds the session queue.
+    const presenterDismiss = dismiss.search(/presenter\s*\.\s*dismiss/);
+    // The watchdog block alone: the dismiss completion closure also settles, so it must not count.
+    const watchdog = blockBody(
+      dismiss.slice(presenterDismiss),
+      /DispatchQueue\s*\.\s*main\s*\.\s*asyncAfter/
+    );
+    expect(watchdog).toMatch(
+      /guard\s+self\s*\.\s*closeUICompletions\s*\[\s*ObjectIdentifier\s*\(\s*presentedVC\s*\)\s*\]\s*!=\s*nil\s+else\s*\{\s*return\s*\}/
+    );
+    expect(watchdog).toMatch(
+      /self\s*\.\s*completeCloseUI\s*\(\s*presentedVC\s*\)/
+    );
+    expect(watchdog).toMatch(
+      /DispatchTime\s*\.\s*now\s*\(\s*\)\s*<\s*deadline/
+    );
+    expect(dismiss).toMatch(
+      /isBeingPresented\s*,\s*DispatchTime\s*\.\s*now\s*\(\s*\)\s*<\s*deadline/
+    );
+  });
+
+  it('joins existing close requests during cleanup and completes when already closed', () => {
     const cleanup = nativeBody(
       'ios/OctopusUIManager.swift',
       /func\s+cleanup\s*\(/
     );
-    expect(cleanup).toMatch(/!\s*presentedVC\s*\.\s*isBeingDismissed/);
     expect(cleanup).toMatch(
-      /presentedVC\s*\.\s*presentingViewController\s*\?\s*\.\s*dismiss\s*\(\s*animated\s*:\s*false\s*,\s*completion\s*:\s*nil\s*\)/
+      /try closeUI\(animated: false, completion: completion\)/
     );
-    expect(cleanup).toMatch(
-      /let\s+completions\s*=\s*closeUICompletions\s*\.\s*values\s*\.\s*flatMap\s*\{\s*\$0\s*\}/
-    );
-    expect(cleanup).toMatch(/closeUICompletions\s*\.\s*removeAll\s*\(\s*\)/);
-    expectCallbacksInvoked(cleanup);
-    expect(
-      cleanup.search(/closeUICompletions\s*\.\s*removeAll\s*\(/)
-    ).toBeLessThan(cleanup.search(callbackIteration));
-    expect(
-      blockBody(
-        dismiss,
-        /guard\s+closeUICompletions\s*\[\s*ObjectIdentifier\s*\(\s*presentedVC\s*\)\s*\]\s*!=\s*nil\s+else/
-      )
-    ).toMatch(/\breturn\s*;?$/);
+    expect(cleanup).toMatch(/catch\s*\{\s*completion\(\)\s*\}/);
   });
 
   it('throws before starting a dismissal when no controller is presented', () => {

@@ -1,8 +1,8 @@
-**@octopus-community/react-native v1.16.0**
+**@octopus-community/react-native v1.16.1**
 
 ---
 
-# @octopus-community/react-native v1.16.0
+# @octopus-community/react-native v1.16.1
 
 ## Enumerations
 

@@ -2,7 +2,11 @@
 import { OctopusReactNativeSdk } from './internals/nativeModule';
 import { sdkVersion } from './internals/sdkVersion';
 import { setIsInitialised } from './internals/initialisationState';
-import { publishIsInitialised } from './internals/stateChannels';
+import {
+  beginSessionStartup,
+  publishIsInitialised,
+  refreshStateSnapshot,
+} from './internals/stateChannels';
 import type { InitializeParams } from './initialize';
 import type { ApiServer } from './types/apiServer';
 
@@ -39,6 +43,10 @@ export interface SwitchCommunityParams {
  * including reactive events ({@link isInitialised}'s counterparts: notification counts,
  * community-access state, SDK events all start emitting for the new community too).
  *
+ * A warm switch waits for a fresh native state snapshot. When an older app binary cannot
+ * confirm that snapshot, listeners receive an empty profile, group list and connection state
+ * until the next native update. A confirmed cold start keeps values received during startup.
+ *
  * **You must remount `<OctopusUIView>` after switching.** Change the `key` prop you pass
  * to `<OctopusUIView>` (e.g. to the new community's API key) so React re-creates the
  * native view for the new community, instead of reusing the one bound to the previous
@@ -69,16 +77,17 @@ export interface SwitchCommunityParams {
  * await connectUser(user);
  * ```
  */
-export function switchCommunity(params: SwitchCommunityParams): Promise<void> {
-  return OctopusReactNativeSdk.switchCommunity({ ...params, sdkVersion }).then(
-    () => {
-      setIsInitialised(true);
-      // Parity wave — state streams: mirror `initialize()`, which already publishes here for
-      // the same reason — the native sides do not agree on whether (or when) they emit
-      // `isInitialisedChanged` around a lifecycle call. Publishing on resolve makes the
-      // `addIsInitialisedListener` channel deterministic on both platforms; a native event
-      // carrying the same value is collapsed by the channel's `equals`.
-      publishIsInitialised(true);
-    }
-  );
+export async function switchCommunity(
+  params: SwitchCommunityParams
+): Promise<void> {
+  const wasStopped = beginSessionStartup();
+  const startup = await OctopusReactNativeSdk.switchCommunity({
+    ...params,
+    sdkVersion,
+  });
+  setIsInitialised(true);
+  publishIsInitialised(true);
+  // Both current bridges emit all three values before acknowledging the snapshot.
+  // A confirmed cold start has no earlier community whose events could cross the switch.
+  await refreshStateSnapshot(startup !== 'cold' && !wasStopped);
 }

@@ -1,4 +1,4 @@
-[**@octopus-community/react-native v1.16.0**](../README.md)
+[**@octopus-community/react-native v1.16.1**](../README.md)
 
 ---
 
@@ -20,12 +20,12 @@ mechanism:**
   native teardown to run underneath — iOS has no native `stop` primitive, so this call
   is a best-effort approximation: disconnect the user, then release the bridge's own SDK
   instance).
-- On Android, the reactive collection jobs (notification counts, community-access state,
-  SDK events, …) are deliberately left running: native `OctopusSDK.stop()` does not
-  complete those Flows, it only makes them stop emitting until the SDK is initialised
-  again, so nothing needs to be cancelled or restarted on this side either.
+- On Android, SDK-wide collections (notification counts, community-access state and SDK
+  events) stop emitting until the SDK is initialised again. Both platforms cancel targeted
+  member and post observations. Start those again after creating the next session.
 
-Once this resolves, [addIsInitialisedListener](addIsInitialisedListener.md) subscribers receive `false`.
+Once this resolves, the cached profile is null, the groups are empty, and the user is
+disconnected. State listeners receive the cleared values, including `false` for initialisation.
 
 ## Returns
 

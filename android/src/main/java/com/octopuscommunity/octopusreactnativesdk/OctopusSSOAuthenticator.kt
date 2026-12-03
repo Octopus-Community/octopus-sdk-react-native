@@ -28,6 +28,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import android.content.Context
 import android.util.Log
+import java.lang.ref.WeakReference
 import java.io.File
 import java.io.IOException
 import java.net.URI
@@ -38,14 +39,19 @@ class OctopusSSOAuthenticator internal constructor(
   private val context: Context,
   private val emitTokenRequest: (String) -> Unit,
   private val connect: suspend (ClientUser, suspend () -> String) -> OctopusResult<ConnectionState, ClientUserError>,
-  private val disconnect: suspend () -> Unit,
+  private val disconnect: suspend () -> Boolean,
   private val pictureLoader: (suspend (String, (File) -> Unit) -> Resource?)? = null
  ) {
   constructor(context: Context, eventEmitter: OctopusEventEmitter) : this(
     context,
     eventEmitter::emitUserTokenRequest,
     { user, provider -> OctopusSDK.connectUser(user = user, tokenProvider = provider) },
-    { if (OctopusSDK.isInitialised) OctopusSDK.disconnectUser() }
+    {
+      if (OctopusSDK.isInitialised) {
+        OctopusSDK.disconnectUser()
+        true
+      } else false
+    }
   )
 
   private val sessionLock = Any()
@@ -72,6 +78,12 @@ class OctopusSSOAuthenticator internal constructor(
       }
       if (!disposed) session = Session(session.generation + 1)
     }
+  }
+
+  internal fun endSessionWithPictureCleanup(): () -> Unit = synchronized(sessionLock) {
+    val cleanup = profilePictureCache.cleanupAfterSession()
+    endSession()
+    cleanup
   }
 
   internal fun dispose() = synchronized(sessionLock) {
@@ -107,7 +119,7 @@ class OctopusSSOAuthenticator internal constructor(
     }
   }
   private val profilePictureCache by lazy {
-    ProfilePictureCache(File(context.cacheDir, "octopus-profile-pictures"))
+    ProfilePictureCache.shared(File(context.cacheDir, "octopus-profile-pictures"))
   }
   private val profilePictureLookup = object : ProfilePictureLookup {
     override fun readLocal(uriOrPath: String): ByteArray? {
@@ -161,7 +173,7 @@ class OctopusSSOAuthenticator internal constructor(
   fun connectUser(params: ReadableMap, promise: Promise) {
     launchInSession(promise) { current ->
       var cachedPicture: File? = null
-      var connected = false
+      var handedToSdk = false
       try {
         val clientUser = parseClientUser(params) { cachedPicture = it }
         val pendingDisconnect = synchronized(sessionLock) { disconnectTask }
@@ -173,15 +185,21 @@ class OctopusSSOAuthenticator internal constructor(
         }
         checkSession(current)
 
+        handedToSdk = true
+        // The native SDK retains this provider for later refreshes, even after a React reload.
+        val owner = WeakReference(this@OctopusSSOAuthenticator)
         when (
-          val result = connect(
-            clientUser,
-            { requestTokenFromRN(current) }
-          )
+          val result = connect(clientUser) {
+            owner.get()?.requestTokenFromRN(current)
+              ?: throw CancellationException("The React runtime was released")
+          }
         ) {
           is OctopusResult.Success -> {
-            checkSession(current)
-            connected = true
+            synchronized(sessionLock) {
+              checkSession(current)
+              profilePictureCache.finish(cachedPicture, connected = true)
+              cachedPicture = null
+            }
             promise.resolve(null)
           }
           is OctopusResult.Failure -> {
@@ -225,8 +243,10 @@ class OctopusSSOAuthenticator internal constructor(
       } catch (e: Exception) {
         promise.reject(CODE_CONNECT_USER_ERROR, "Failed to connect user: ${e.message}", e)
       } finally {
-        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-          profilePictureCache.finish(cachedPicture, connected)
+        if (cachedPicture != null) {
+          withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+            profilePictureCache.finish(cachedPicture, connected = false, handedToSdk = handedToSdk)
+          }
         }
       }
     }
@@ -288,12 +308,13 @@ class OctopusSSOAuthenticator internal constructor(
       if (!disposed && previous?.generation == session.generation && !previous.task.isCompleted) {
         previous.task
       } else {
+        val cleanupPictures = profilePictureCache.cleanupAfterSession()
         endSession(CODE_TOKEN_REQUEST_CANCELLED)
         // Serialize distinct logout generations too. A previous failure must not stop a
         // later logout from trying to disconnect the newer session.
         disconnectScope.async {
           previous?.task?.join()
-          disconnect()
+          if (disconnect()) cleanupPictures()
         }.also { disconnectTask = PendingDisconnect(session.generation, it) }
       }
     }

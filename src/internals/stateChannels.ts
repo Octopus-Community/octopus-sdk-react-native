@@ -38,6 +38,11 @@ class StateChannel<T> {
   private cacheSubscription: EmitterSubscription | null = null;
   private value: T;
   private hasValue: boolean;
+  private received = false;
+
+  hasReceived(value: T): boolean {
+    return this.received && this.equals(this.value, value);
+  }
 
   /**
    * @param eventName - Native event carrying this channel's payload.
@@ -65,7 +70,7 @@ class StateChannel<T> {
 
   /** The last value received, or the channel's fallback when nothing has arrived yet. */
   current(): T {
-    this.attach();
+    trackCurrentState();
     return this.copy(this.value);
   }
 
@@ -77,7 +82,7 @@ class StateChannel<T> {
    * itself during the replay. Flutter's `StreamController` isolates subscribers the same way.
    */
   subscribe(listener: (value: T) => void): EmitterSubscription {
-    this.attach();
+    trackCurrentState();
 
     let hasSeen = false;
     let seen: T;
@@ -108,19 +113,18 @@ class StateChannel<T> {
   }
 
   /**
-   * Starts keeping this channel's cache warm, and asks the native side for the value it holds
-   * right now. Idempotent.
+   * Starts keeping this channel's cache warm. Idempotent.
    */
   attach(): void {
     if (this.cacheSubscription != null) return;
     this.cacheSubscription = eventEmitter.addListener(
       this.eventName,
       (payload: unknown) => {
+        this.received = true;
         this.value = this.decode(payload);
         this.hasValue = true;
       }
     );
-    requestStateSnapshot();
   }
 }
 
@@ -128,16 +132,66 @@ class StateChannel<T> {
  * Attaches every state channel, so their caches track the native state from this point on whether
  * or not a host has subscribed.
  *
- * Called by `initialize()` — the React Native counterpart of the Flutter wrapper calling
+ * Called before either native startup path — the React Native counterpart of the Flutter wrapper calling
  * `_initializeEventChannel()` on entry. Without it a channel only starts caching when a host first
  * touches it, and that host's first read is necessarily the fallback.
  */
 export const attachStateChannels = (): void => {
-  snapshotRequested = false;
   profileChannel.attach();
   groupsChannel.attach();
   connectionStateChannel.attach();
   isInitialisedChannel.attach();
+};
+
+// Only the first startup after an observed stop can use that stop as evidence on an older
+// native binary. A second call may be a warm switch, even before the first promise settles.
+let startups = 0;
+let startupsBeforeStop = 0;
+
+export const beginSessionStartup = (): boolean => {
+  attachStateChannels();
+  const wasStopped =
+    startups === startupsBeforeStop && isInitialisedChannel.hasReceived(false);
+  startups++;
+  return wasStopped;
+};
+
+// A snapshot contains all channels, so install every cache before asking for one.
+const trackCurrentState = (): void => {
+  attachStateChannels();
+  requestStateSnapshot();
+};
+
+/** Drop values whose native session has ended, including events in flight during a switch. */
+const clearCommunityState = (): void => {
+  attachStateChannels();
+  deviceEventEmitter.emit('profileChanged', { profile: null });
+  deviceEventEmitter.emit('groupsChanged', { groups: [] });
+  deviceEventEmitter.emit('connectionStateChanged', { connected: false });
+};
+
+let sessionRevision = 0;
+
+/** Read the active session even if an earlier subscriber already requested a snapshot. */
+export const refreshStateSnapshot = async (
+  clearIfMissing = false
+): Promise<void> => {
+  const revision = ++sessionRevision;
+  snapshotRequested = false;
+  const replayed = await requestStateSnapshot();
+  if (!replayed && clearIfMissing && revision === sessionRevision)
+    clearCommunityState();
+};
+
+/** The stopped native SDK no longer emits these values itself. */
+export const prepareStoppedState = (): (() => void) => {
+  const startsBeforeRequest = startups;
+  return () => {
+    startupsBeforeStop = startsBeforeRequest;
+    sessionRevision++;
+    clearCommunityState();
+    publishIsInitialised(false);
+  };
 };
 
 /**
@@ -165,7 +219,7 @@ const deviceEventEmitter = DeviceEventEmitter;
 
 /**
  * Whether the native side has already been asked to re-emit its current state. Reset by
- * {@link attachStateChannels} so a re-`initialize()` asks again, and on failure so a later attach
+ * {@link refreshStateSnapshot} when a native session starts, and on failure so a later attach
  * retries.
  */
 let snapshotRequested = false;
@@ -187,11 +241,11 @@ let snapshotUnavailable = false;
  * explicitly instead.
  *
  * One call covers all four channels, so it is made once per initialisation rather than once per
- * attach. Fire-and-forget: a failure only means the snapshot is missing, and the next native change
- * still arrives normally.
+ * attach. A successful switch waits for this replay. If the bridge is unavailable, the cleared
+ * values remain valid fallbacks until a live update arrives.
  */
-const requestStateSnapshot = (): void => {
-  if (snapshotRequested || snapshotUnavailable) return;
+const requestStateSnapshot = async (): Promise<boolean> => {
+  if (snapshotRequested || snapshotUnavailable) return false;
   snapshotRequested = true;
 
   const request = OctopusReactNativeSdk.requestStateSnapshot as unknown;
@@ -204,27 +258,15 @@ const requestStateSnapshot = (): void => {
       'The native Octopus module has no requestStateSnapshot method. Rebuild the native app to ' +
         'get the current state replayed on subscribe.'
     );
-    return;
+    return false;
   }
 
-  let result: unknown;
   try {
-    result = (request as () => unknown).call(OctopusReactNativeSdk);
+    return (await request.call(OctopusReactNativeSdk)) === true;
   } catch (error) {
     snapshotRequested = false;
     log(LogLevel.WARN, 'Failed to request the Octopus state snapshot', error);
-    return;
-  }
-
-  if (
-    typeof result === 'object' &&
-    result !== null &&
-    typeof (result as Promise<void>).then === 'function'
-  ) {
-    (result as Promise<void>).then(undefined, (error: unknown) => {
-      snapshotRequested = false;
-      log(LogLevel.WARN, 'Failed to request the Octopus state snapshot', error);
-    });
+    return false;
   }
 };
 

@@ -12,8 +12,9 @@ import {
 } from './internals/iconOverrides';
 import type { OctopusIcons } from './types/octopusIcons';
 import {
-  attachStateChannels,
+  beginSessionStartup,
   publishIsInitialised,
+  refreshStateSnapshot,
 } from './internals/stateChannels';
 import type { ApiServer } from './types/apiServer';
 import { setIsInitialised } from './internals/initialisationState';
@@ -504,7 +505,7 @@ export function initialize(params: InitializeParams): Promise<void> {
   // before handing over to the native side, so a value published *during* initialization is
   // captured rather than missed. This is the counterpart of the Flutter wrapper calling
   // `_initializeEventChannel()` on entry to `initialize()`.
-  attachStateChannels();
+  beginSessionStartup();
 
   return OctopusReactNativeSdk.initialize(paramsWithColorScheme).then(() => {
     // Re-push an active setThemeMode() force now that the native side exists (iOS holds the
@@ -519,5 +520,6 @@ export function initialize(params: InitializeParams): Promise<void> {
     // publishing here makes the `addIsInitialisedListener` channel deterministic on both. A
     // native event carrying the same value is collapsed as a duplicate.
     publishIsInitialised(true);
+    refreshStateSnapshot();
   });
 }

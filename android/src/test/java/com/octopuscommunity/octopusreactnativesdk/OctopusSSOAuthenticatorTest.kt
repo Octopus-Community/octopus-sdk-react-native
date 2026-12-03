@@ -83,7 +83,7 @@ class OctopusSSOAuthenticatorTest {
         connectedUsers += user.userId
         OctopusResult.Success(ConnectionState.NotConnected)
       }
-  ) = OctopusSSOAuthenticator(context, requests::add, connect, disconnect, pictureLoader)
+  ) = OctopusSSOAuthenticator(context, requests::add, connect, { disconnect(); true }, pictureLoader)
     .also { authenticators += it }
 
   private fun params(user: String, picture: Boolean = false) = JavaOnlyMap.of("userId", user).apply {
@@ -148,6 +148,60 @@ class OctopusSSOAuthenticatorTest {
     oldResult.assertRejected(cancellationCode)
     assertEquals(listOf("new-user"), connectedUsers)
     assertTrue(requests.isEmpty())
+  }
+
+  @Test
+  fun `logout clears a bridge-owned avatar left by an earlier runtime`() {
+    val directory = File(context.cacheDir, "octopus-profile-pictures")
+    val previous = ProfilePictureCache(directory)
+    val avatar = previous.store(byteArrayOf(42))
+    previous.finish(avatar, true)
+    try {
+      val logout = Result()
+      authenticator().disconnectUser(logout.promise)
+      await { logout.calls.isNotEmpty() }
+      logout.assertResolved()
+      assertFalse("a previous user's avatar remained after logout", avatar.exists())
+    } finally {
+      avatar.delete()
+    }
+  }
+
+  @Test
+  fun `a rejected community switch preserves the current inline avatar`() {
+    val directory = File(context.cacheDir, "octopus-profile-pictures")
+    val cache = ProfilePictureCache.shared(directory)
+    val avatar = cache.store(byteArrayOf(74))
+    cache.finish(avatar, true)
+    val module = OctopusReactModule(context)
+    try {
+      val result = Result()
+      module.switchCommunity(JavaOnlyMap.of(
+        "apiKey", "test-key", "connectionMode", JavaOnlyMap.of("type", "unknown")
+      ), result.promise)
+      await { result.calls.isNotEmpty() }
+      result.assertRejected("SWITCH_COMMUNITY_ERROR")
+      assertTrue(avatar.isFile)
+    } finally {
+      module.invalidate()
+      avatar.delete()
+    }
+  }
+
+  @Test
+  fun `a signer captured by the editor before unregister declines immediately`() {
+    val module = OctopusReactModule(context)
+    try {
+      BridgeShareTokenBroker.registerProvider()
+      val sign = requireNotNull(BridgeShareTokenBroker.providerOrNull())
+      BridgeShareTokenBroker.unregisterProvider()
+      kotlinx.coroutines.runBlocking {
+        kotlinx.coroutines.withTimeout(2000) { assertNull(sign("fingerprint")) }
+      }
+    } finally {
+      BridgeShareTokenBroker.unregisterProvider()
+      module.invalidate()
+    }
   }
 
   @Test
@@ -657,14 +711,25 @@ class OctopusSSOAuthenticatorTest {
   }
 
   @Test
-  fun `logout is idempotent after the native SDK has stopped`() {
-    val auth = OctopusSSOAuthenticator(context, OctopusEventEmitter(context))
-      .also { authenticators += it }
-    repeat(2) {
-      val result = Result()
-      auth.disconnectUser(result.promise)
-      await { result.calls.isNotEmpty() }
-      result.assertResolved()
+  fun `stop and idle logout preserve the avatar a new runtime can restore`() {
+    val avatarCache = ProfilePictureCache.shared(File(context.cacheDir, "octopus-profile-pictures"))
+    val avatar = avatarCache.store(byteArrayOf(42))
+    avatarCache.finish(avatar, true)
+    val module = OctopusReactModule(context)
+    try {
+      val stopped = Result()
+      module.stop(stopped.promise)
+      stopped.assertResolved()
+      repeat(2) {
+        val result = Result()
+        module.disconnectUser(result.promise)
+        await { result.calls.isNotEmpty() }
+        result.assertResolved()
+        assertTrue(avatar.isFile)
+      }
+    } finally {
+      module.invalidate()
+      avatar.delete()
     }
   }
 

@@ -49,6 +49,11 @@ For SSO mode:
 
 * your app manages user authentication and certain profile fields; you specify which profile fields your app will handle directly
 * you must provide a token provider that returns a valid JWT for the connected user. **The JWT must be signed on your backend** using the secret key provided by Octopus — never embed the secret in the app. See [Generate a signed JWT for SSO](https://doc.octopuscommunity.com/backend/sso)
+* **register `useUserTokenProvider` or `addUserTokenRequestListener` before calling
+  `connectUser`.** A token request emitted while nothing is listening is dropped. An unanswered
+  token request fails after a fixed **60 s**; this timeout is not configurable. The iOS
+  anonymous fallback described [below](#handling-a-refused-connection) can still resolve the
+  promise after this timeout when nothing is connected yet.
 * **handle the `connectUser` rejection.** The promise rejects when the platform refuses the
   connection — banned user, JWT the backend won't accept, no network. Ignoring it leaves the user
   anonymous while your app believes it connected them, which the user experiences as a login

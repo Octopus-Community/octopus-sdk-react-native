@@ -12,6 +12,7 @@ import { LogLevel } from '../enums/LogLevel.enum';
 
 const mockRequestStateSnapshot = jest.fn();
 const mockInitialize = jest.fn();
+const mockSwitchCommunity = jest.fn();
 /** Flipped by the "JS newer than the native binary" test. */
 let mockSnapshotAvailable = true;
 
@@ -20,6 +21,8 @@ jest.mock('../internals/nativeModule', () => ({
     // `NativeEventEmitter` calls these on every add/remove.
     addListener: jest.fn(),
     removeListeners: jest.fn(),
+    stop: () => Promise.resolve(),
+    switchCommunity: (...args: unknown[]) => mockSwitchCommunity(...args),
     initialize: (...args: unknown[]) => mockInitialize(...args),
     get requestStateSnapshot() {
       return mockSnapshotAvailable
@@ -36,6 +39,8 @@ type StateApi = typeof import('../addProfileListener') &
   typeof import('../addIsInitialisedListener') &
   typeof import('../isInitialised') &
   typeof import('../initialize') &
+  typeof import('../switchCommunity') &
+  typeof import('../stop') &
   typeof import('../internals/logger');
 
 /**
@@ -58,6 +63,8 @@ const loadApi = (): StateApi => {
       ...require('../addIsInitialisedListener'),
       ...require('../isInitialised'),
       ...require('../initialize'),
+      ...require('../switchCommunity'),
+      ...require('../stop'),
       ...require('../internals/logger'),
     };
   });
@@ -87,6 +94,8 @@ beforeEach(() => {
   mockSnapshotAvailable = true;
   mockRequestStateSnapshot.mockReset();
   mockRequestStateSnapshot.mockResolvedValue(undefined);
+  mockSwitchCommunity.mockReset();
+  mockSwitchCommunity.mockResolvedValue(undefined);
   mockInitialize.mockReset();
   mockInitialize.mockResolvedValue(undefined);
 });
@@ -569,5 +578,160 @@ describe('initialize()', () => {
 
     // Attaching before the native call is what makes this value survive to a late subscriber.
     expect(api.getProfile()).toEqual({ entitlements: [], clientUserId: 'u1' });
+  });
+});
+
+describe('session transitions', () => {
+  it('clears the getters and notifies subscribers when the native SDK stops emitting', async () => {
+    const api = loadApi();
+    await api.initialize(initializeParams);
+    const profile = jest.fn();
+    const groups = jest.fn();
+    const connection = jest.fn();
+    api.addProfileListener(profile);
+    api.addGroupsListener(groups);
+    api.addConnectionStateListener(connection);
+    emit('profileChanged', { profile: { clientUserId: 'member' } });
+    emit('groupsChanged', { groups: [wireGroup()] });
+    emit('connectionStateChanged', { connected: true, isGuest: false });
+
+    await api.stop();
+
+    expect(api.getProfile()).toBeNull();
+    expect(api.getGroups()).toEqual([]);
+    expect(api.isUserConnected()).toBe(false);
+    expect(profile).toHaveBeenLastCalledWith(null);
+    expect(groups).toHaveBeenLastCalledWith([]);
+    expect(connection).toHaveBeenLastCalledWith({ connected: false });
+  });
+
+  it('waits for the new snapshot even when an old profile arrives during a warm switch', async () => {
+    const api = loadApi();
+    await api.initialize(initializeParams);
+    emit('profileChanged', { profile: { clientUserId: 'old' } });
+    emit('connectionStateChanged', { connected: true });
+    emit('groupsChanged', { groups: [wireGroup()] });
+    mockSwitchCommunity.mockImplementationOnce(async () => {
+      emit('profileChanged', { profile: { clientUserId: 'late-old' } });
+    });
+    const liveGroups = jest.fn();
+    api.addGroupsListener(liveGroups);
+    liveGroups.mockClear();
+    let releaseSnapshot!: () => void;
+    const snapshotStarted = new Promise<void>((started) => {
+      mockRequestStateSnapshot.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            releaseSnapshot = () => {
+              emit('groupsChanged', { groups: [wireGroup({ id: 'new' })] });
+              emit('profileChanged', { profile: null });
+              emit('connectionStateChanged', { connected: false });
+              resolve(true);
+            };
+            started();
+          })
+      );
+    });
+    const settled = jest.fn();
+    const switching = api.switchCommunity(initializeParams).then(settled);
+    await snapshotStarted;
+    await Promise.resolve();
+    expect(settled).not.toHaveBeenCalled();
+    releaseSnapshot();
+    await switching;
+    expect(liveGroups.mock.calls).toEqual([[[wireGroup({ id: 'new' })]]]);
+
+    const profile = jest.fn();
+    api.addProfileListener(profile);
+    expect(profile).toHaveBeenLastCalledWith(null);
+    expect(api.isUserConnected()).toBe(false);
+    expect(api.getGroups()).toEqual([wireGroup({ id: 'new' })]);
+  });
+
+  it('retains the active session when a switch is rejected', async () => {
+    const api = loadApi();
+    await api.initialize(initializeParams);
+    emit('groupsChanged', { groups: [wireGroup()] });
+    mockSwitchCommunity.mockRejectedValueOnce(
+      new Error('invalid configuration')
+    );
+
+    await expect(api.switchCommunity(initializeParams)).rejects.toThrow();
+    expect(api.getGroups()).toEqual([wireGroup()]);
+  });
+
+  it.each([false, true])(
+    'keeps a confirmed cold start with a missing or failed snapshot (%s)',
+    async (available) => {
+      mockSnapshotAvailable = available;
+      const api = loadApi();
+      api.addIsInitialisedListener(jest.fn());
+      emit('isInitialisedChanged', { isInitialised: false });
+      mockSwitchCommunity.mockImplementationOnce(async () => {
+        emit('groupsChanged', { groups: [wireGroup()] });
+      });
+      mockRequestStateSnapshot.mockRejectedValueOnce(
+        new Error('snapshot failed')
+      );
+      await api.switchCommunity(initializeParams);
+      expect(api.getGroups()).toEqual([wireGroup()]);
+    }
+  );
+
+  it('uses an observed stop as cold-start evidence for only one overlapping switch', async () => {
+    mockSnapshotAvailable = false;
+    const api = loadApi();
+    api.addIsInitialisedListener(jest.fn());
+    emit('isInitialisedChanged', { isInitialised: false });
+    let finishWarm!: () => void;
+    mockSwitchCommunity.mockResolvedValueOnce(undefined).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishWarm = resolve;
+        })
+    );
+    const first = api.switchCommunity(initializeParams);
+    const second = api.switchCommunity(initializeParams);
+    await first;
+    emit('profileChanged', { profile: { clientUserId: 'late-first' } });
+    finishWarm();
+    await second;
+    expect(api.getProfile()).toBeNull();
+  });
+
+  it('does not clear a newer session when an older snapshot fails late', async () => {
+    const api = loadApi();
+    await api.initialize(initializeParams);
+    let failSnapshot!: () => void;
+    const snapshotStarted = new Promise<void>((started) => {
+      mockRequestStateSnapshot.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            failSnapshot = () => reject(new Error('old snapshot failed'));
+            started();
+          })
+      );
+    });
+    const first = api.switchCommunity(initializeParams);
+    await snapshotStarted;
+    mockRequestStateSnapshot.mockImplementationOnce(async () => {
+      emit('profileChanged', { profile: { clientUserId: 'current' } });
+      return true;
+    });
+    await api.switchCommunity(initializeParams);
+    failSnapshot();
+    await first;
+    expect(api.getProfile()?.clientUserId).toBe('current');
+  });
+
+  it('clears ambiguous events from an older binary after a warm switch without a snapshot', async () => {
+    mockSnapshotAvailable = false;
+    const api = loadApi();
+    await api.initialize(initializeParams);
+    mockSwitchCommunity.mockImplementationOnce(async () => {
+      emit('profileChanged', { profile: { clientUserId: 'late-old' } });
+    });
+    await api.switchCommunity(initializeParams);
+    expect(api.getProfile()).toBeNull();
   });
 });

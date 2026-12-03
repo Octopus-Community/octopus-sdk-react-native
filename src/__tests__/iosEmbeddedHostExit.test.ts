@@ -28,10 +28,10 @@ const BRIDGE = source('ios/OctopusReactNativeSdk.swift');
 const CONTAINER = source('ios/OctopusUIViewManager.swift');
 
 describe('iOS embedded view with a host exit', () => {
-  describe('OctopusEmbeddedHostingController', () => {
+  describe('OctopusHostingController', () => {
     const body = typeBody(
       UI_MANAGER,
-      /class\s+OctopusEmbeddedHostingController\s*<[^>]*>\s*:\s*UIHostingController\s*<\s*Content\s*>/
+      /class\s+OctopusHostingController\s*<[^>]*>\s*:\s*UIHostingController\s*<\s*Content\s*>/
     );
 
     it.each(['presentingViewController', 'navigationController'])(
@@ -55,7 +55,7 @@ describe('iOS embedded view with a host exit', () => {
 
     it('hosts the SDK in the isolating controller, not a plain UIHostingController', () => {
       expect(body).toMatch(
-        /let\s+hostingController\s*=\s*OctopusEmbeddedHostingController\s*\(/
+        /let\s+hostingController\s*=\s*OctopusHostingController\s*\(/
       );
       expect(body).not.toMatch(/\bUIHostingController\s*\(/);
     });
@@ -65,12 +65,8 @@ describe('iOS embedded view with a host exit', () => {
         /hostingController\s*\.\s*isolatesHostPresentation\s*=\s*navBarLeadingAction\s*!=\s*nil/;
       expect(body).toMatch(isolation);
       const isolatedAt = body.search(isolation);
-      const attachedAt = body.search(
-        /\.\s*addSubview\s*\(\s*hostingController/
-      );
-      expect(attachedAt).toBeGreaterThan(isolatedAt);
       expect(
-        body.search(/\.\s*addChild\s*\(\s*hostingController/)
+        body.search(/\.attachHostingController\(hostingController\)/)
       ).toBeGreaterThan(isolatedAt);
     });
   });
@@ -87,7 +83,7 @@ describe('iOS embedded view with a host exit', () => {
 
     it('routes postCreated to onBackRequested only for a root editor with a host exit', () => {
       expect(bridge).toMatch(
-        /if\s+leadingAction\s*!=\s*nil\s*,\s*case\s+\.\s*home\s*\(\s*\.\s*createPost\s*\)\s*=\s*initialScreen\s*,[^{]*as\?\s*OctopusEmbeddedContainerView\s*\{\s*container\s*\.\s*routePublishToBackRequested\s*\(\s*octopus\s*\.\s*eventPublisher/
+        /if\s+leadingAction\s*!=\s*nil\s*,\s*case\s+\.\s*home\s*\(\s*\.\s*createPost\s*\)\s*=\s*initialScreen\s*\{\s*containerView\s*\.\s*routePublishToBackRequested\s*\(\s*octopus\s*\.\s*eventPublisher/
       );
       expect(bridge).toMatch(/if\s+case\s+\.\s*postCreated\s*=\s*event/);
     });
@@ -108,5 +104,39 @@ describe('iOS embedded view with a host exit', () => {
       // Stored, so the subscription lives as long as the container.
       expect(route).toMatch(/publishSubscription\s*=\s*published\b/);
     });
+  });
+});
+
+describe('iOS presentation lifetime', () => {
+  it('performs shared UIKit cleanup on main before settling stop', () => {
+    const cleanup = functionBody(BRIDGE, /private func cleanup\s*\(/);
+    expect(BRIDGE).toMatch(/@MainActor\s+private func cleanup/);
+    expect(cleanup).toContain('uiManager.cleanup(completion: completion)');
+    const stop = functionBody(BRIDGE, /func stop\s*\(/);
+    expect(stop).toMatch(/cleanup\s*\{\s*resolve\(self\.octopusSDK == nil\)/);
+  });
+
+  it('detaches the child when leaving the window and reuses it on return', () => {
+    const moved = functionBody(CONTAINER, /func didMoveToWindow\s*\(/);
+    expect(moved).toMatch(
+      /window == nil[^}]*willMove\(toParent: nil\)[^}]*removeFromSuperview\(\)[^}]*removeFromParent\(\)/
+    );
+    expect(moved).toMatch(
+      /if let hostingController[^}]*attachHostingController\(hostingController\)/
+    );
+  });
+
+  it('reinstalls each presentation’s link policy when it appears again', () => {
+    const fullscreen = functionBody(UI_MANAGER, /func openUI\s*\(/);
+    const embedded = functionBody(UI_MANAGER, /func addEmbeddedView\s*\(/);
+    expect(fullscreen).toMatch(
+      /hostingController\.onAppear = applyInterception/
+    );
+    expect(embedded).toMatch(/hostingController\.onAppear = activateEmbedded/);
+    expect(embedded).toMatch(
+      /let activateEmbedded = [^}]*fullscreen\.isBeingDismissed [^}]*} applyInterception\(\)/
+    );
+    const appearing = functionBody(UI_MANAGER, /func viewWillAppear\s*\(/);
+    expect(appearing).toMatch(/onAppear\?\(\)/);
   });
 });

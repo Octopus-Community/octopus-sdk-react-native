@@ -190,6 +190,28 @@ class ProfilePictureInputTest {
   }
 
   @Test
+  fun `ending a session defers deletion of a pinned avatar from an earlier process`() {
+    val directory = java.nio.file.Files.createTempDirectory("rn-picture-cache-").toFile()
+    try {
+      val beforeRestart = ProfilePictureCache(directory)
+      beforeRestart.finish(beforeRestart.store(png), true)
+      val cache = ProfilePictureCache(directory)
+      val pendingAvatar = cache.store(png)
+      val cleanup = cache.cleanupAfterSession()
+      cleanup()
+      assertTrue(pendingAvatar.isFile)
+      val nextAvatar = cache.store(png + byteArrayOf(1))
+      cache.finish(nextAvatar, true)
+      cache.finish(pendingAvatar, false)
+      assertFalse(pendingAvatar.exists())
+      cleanup()
+      assertTrue(nextAvatar.isFile)
+    } finally {
+      directory.deleteRecursively()
+    }
+  }
+
+  @Test
   fun `hash cache reuses URIs rotates old files and protects in-flight connections`() {
     val directory = java.nio.file.Files.createTempDirectory("rn-picture-cache-").toFile()
     try {
@@ -209,6 +231,9 @@ class ProfilePictureInputTest {
       cache.finish(failed, false)
       assertTrue(replacement.isFile)
       assertFalse(failed.exists())
+      val persisted = cache.store(png + byteArrayOf(5))
+      cache.finish(persisted, connected = false, handedToSdk = true)
+      assertTrue("a native failure can still persist the URI", persisted.isFile)
       val inFlight = cache.store(png + byteArrayOf(3))
       val newer = cache.store(png + byteArrayOf(4))
       cache.finish(newer, true)

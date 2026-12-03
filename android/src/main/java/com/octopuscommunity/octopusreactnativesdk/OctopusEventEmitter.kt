@@ -210,7 +210,20 @@ class OctopusEventEmitter(private val reactContext: ReactContext) {
       .emit(eventName, params)
   }
 
+  internal fun whenCurrent(action: () -> Unit) {
+    synchronized(Companion) {
+      if (instance === this) action()
+    }
+  }
+
   companion object {
+    @Volatile
     var instance: OctopusEventEmitter? = null
+      @Synchronized set(value) {
+        if (field === value) return
+        field = value
+        ClientObjectBridge.unregisterNavigateCallback()
+        BridgeShareTokenBroker.unregisterProvider()
+      }
   }
 }

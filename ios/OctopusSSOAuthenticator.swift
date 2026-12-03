@@ -20,7 +20,7 @@ class OctopusSSOAuthenticator {
     var timeoutTask: Task<Void, Never>?
   }
 
-  /// Guards ``pendingTokenRequests``.
+  /// Guards pending requests, the session generation, and the native operation queue.
   ///
   /// The dictionary is reached from three unrelated contexts: the bridge queue
   /// (`completeTokenRequest`, `cancelTokenRequest`, `disconnectUser`), the native SDK's
@@ -29,6 +29,26 @@ class OctopusSSOAuthenticator {
   /// lock, since either could re-enter.
   private let pendingTokenRequestsLock = NSLock()
   private var pendingTokenRequests: [String: PendingTokenRequest] = [:]
+
+  // The bridge records the generation before dispatching avatar preparation. Only the
+  // shorter native connection operations are ordered, so logout can bypass a slow avatar.
+  private var sessionGeneration: UInt64 = 0
+  private var nativeOperation: Task<Void, Error>?
+
+  var generation: UInt64 {
+    pendingTokenRequestsLock.withLock { sessionGeneration }
+  }
+
+  // Caller holds pendingTokenRequestsLock. A failure only belongs to its own operation.
+  private func enqueueNativeOperation(_ operation: @escaping () async throws -> Void) -> Task<Void, Error> {
+    let previous = nativeOperation
+    let task = Task {
+      _ = await previous?.result
+      try await operation()
+    }
+    nativeOperation = task
+    return task
+  }
 
   init(octopusSDK: OctopusSDK, eventManager: OctopusEventManager) {
     self.octopusSDK = octopusSDK
@@ -40,7 +60,8 @@ class OctopusSSOAuthenticator {
     // weakly and gives up as soon as it is gone, so nothing is left to resume the continuation —
     // and an unresumed `CheckedContinuation` is a leak the Swift runtime reports. The whole bridge
     // is being torn down, hence the same error the token provider raises for that case.
-    for pending in takeAllPendingTokenRequests() {
+    let remaining = pendingTokenRequestsLock.withLock { takeAllPendingTokenRequests() }
+    for pending in remaining {
       settle(pending, with: .failure(AuthenticatorDeallocatedError()))
     }
   }
@@ -71,7 +92,7 @@ class OctopusSSOAuthenticator {
   /// return without ever requesting a token — no request is created on that path, so nothing is
   /// left unsettled, but the promise resolves all the same.
   /// `ConnectUserErrorCode` documents the consequence for JS consumers.
-  func connectUser(params: [String: Any]) async throws {
+  func connectUser(params: [String: Any], generation: UInt64) async throws {
     guard let octopus = octopusSDK else {
       throw AuthenticationError.sdkNotInitialized
     }
@@ -82,9 +103,18 @@ class OctopusSSOAuthenticator {
         // Deliberately not a `CancellationError`: that is how JS declining a request is
         // reported, and a torn-down authenticator is not JS declining anything.
         guard let self else { throw AuthenticatorDeallocatedError() }
-        return try await self.requestTokenFromRN()
+        return try await self.requestTokenFromRN(generation: generation)
       }
-      try await octopus.connectUser(clientUser, tokenProvider: tokenProvider)
+      let operation = pendingTokenRequestsLock.withLock {
+        enqueueNativeOperation {
+          guard generation == self.generation else { throw CancellationError() }
+          try await octopus.connectUser(clientUser, tokenProvider: tokenProvider)
+          guard generation == self.generation else { throw CancellationError() }
+        }
+      }
+      try await operation.value
+    } catch is CancellationError {
+      throw ConnectUserBridgeError(from: .other(CancellationError()))
     } catch let error as AuthenticationError {
       throw error
     } catch let error as OctopusConnectUserError {
@@ -121,11 +151,14 @@ class OctopusSSOAuthenticator {
   /// The wait is bounded by ``tokenRequestTimeoutMilliseconds``. JS may never answer — no
   /// listener is registered, or a listener drops the `requestId` — and the native event channel
   /// has no buffer, so an unbounded wait would leave `connectUser`'s promise pending forever.
-  private func requestTokenFromRN() async throws -> String {
+  private func requestTokenFromRN(generation: UInt64) async throws -> String {
     let requestId = UUID().uuidString
 
     return try await withCheckedThrowingContinuation { continuation in
-      storePendingTokenRequest(continuation, for: requestId)
+      guard storePendingTokenRequest(continuation, for: requestId, generation: generation) else {
+        continuation.resume(throwing: CancellationError())
+        return
+      }
       eventManager?.emitUserTokenRequest(requestId: requestId)
       failTokenRequestOnTimeout(requestId: requestId)
     }
@@ -165,11 +198,13 @@ class OctopusSSOAuthenticator {
 
   private func storePendingTokenRequest(
     _ continuation: CheckedContinuation<String, Error>,
-    for requestId: String
-  ) {
+    for requestId: String, generation: UInt64
+  ) -> Bool {
     pendingTokenRequestsLock.lock()
     defer { pendingTokenRequestsLock.unlock() }
+    guard generation == sessionGeneration else { return false }
     pendingTokenRequests[requestId] = PendingTokenRequest(continuation: continuation)
+    return true
   }
 
   /// Records `task` as `requestId`'s timer, reporting whether the request was still pending.
@@ -194,27 +229,33 @@ class OctopusSSOAuthenticator {
     return pendingTokenRequests.removeValue(forKey: requestId)
   }
 
+  // Caller holds pendingTokenRequestsLock.
   private func takeAllPendingTokenRequests() -> [PendingTokenRequest] {
-    pendingTokenRequestsLock.lock()
-    defer { pendingTokenRequestsLock.unlock() }
     let pending = Array(pendingTokenRequests.values)
     pendingTokenRequests.removeAll()
     return pending
   }
 
-  func disconnectUser() throws {
-    guard let octopus = octopusSDK else {
-      throw AuthenticationError.sdkNotInitialized
+  /// Invalidate stale providers and queue the transition before a newer sign-in can run.
+  @discardableResult
+  func endSession(_ transition: @escaping () async throws -> Void) -> Task<Void, Error> {
+    let (pending, operation) = pendingTokenRequestsLock.withLock {
+      sessionGeneration += 1
+      return (takeAllPendingTokenRequests(), enqueueNativeOperation(transition))
     }
-    
-    octopus.disconnectUser()
+    for request in pending {
+      settle(request, with: .failure(CancellationError()))
+    }
+    return operation
+  }
 
-    // Cancel all pending token requests
-    for pending in takeAllPendingTokenRequests() {
-      settle(pending, with: .failure(CancellationError()))
+  func disconnectUser() -> Task<Void, Error> {
+    endSession { [octopusSDK] in
+      guard let octopus = octopusSDK else { throw AuthenticationError.sdkNotInitialized }
+      try await octopus.disconnectUser()
     }
   }
-  
+
   private func parseClientUser(from params: [String: Any]) async throws -> ClientUser {
     guard let userId = params["userId"] as? String else {
       throw AuthenticationError.invalidUserParams

@@ -26,8 +26,6 @@ import com.octopuscommunity.sdk.domain.repository.GroupFollowUnfollowError
 import com.octopuscommunity.sdk.domain.repository.RefreshEntitlementsError
 import com.octopuscommunity.sdk.domain.repository.SetReactionError
 import java.util.Date
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,34 +45,30 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
   private var hasAccessToCommunityJob: Job? = null
   private var communityAccessDeniedReasonJob: Job? = null
   private var eventsJob: Job? = null
-  private var communityDataJob: Job? = null
+  private val repositoryObservations = RepositoryObservations(coroutineScope)
   private var profileJob: Job? = null
   private var groupsJob: Job? = null
   private var connectionStateJob: Job? = null
   private var isInitialisedJob: Job? = null
 
-  // Last value seen on each state channel, so [requestStateSnapshot] can re-emit it to a JS side
-  // that started listening later. `hasProfile` is separate because `null` is a real profile value
-  // ("not connected"), distinct from "nothing received yet".
-  private var hasProfile = false
-  private var lastProfile: OctopusProfile? = null
-  private var lastGroups: List<OctopusGroup>? = null
-  private var lastConnectionState: ConnectionState? = null
-
-  // Parity wave — client-object bridge. One Job per active
-  // `addClientObjectRelatedPostListener` subscription, keyed by the JS-minted observationId.
-  // Deliberately NOT the single-`Job` shape `communityDataJob` uses: the native
-  // `getClientObjectRelatedPostFlow` is per-object, and a host showing two of its objects on
-  // one screen must be able to observe both.
-  private val clientObjectPostJobs = ConcurrentHashMap<String, Job>()
+  // Each set of collectors writes only to its own session's replay, including during teardown.
+  private class SessionState {
+    var profile: OctopusProfile? = null
+    var groups: List<OctopusGroup> = emptyList()
+    var connection: ConnectionState = ConnectionState.NotConnected
+  }
+  @Volatile private var sessionState = SessionState()
 
   override fun getName(): String = NAME
 
   @ReactMethod
   fun initialize(options: ReadableMap, promise: Promise) {
+    var repositoryChange: Long? = null
     val success = sdkInitializer.initialize(reactApplicationContext, options, promise) {
       ssoAuthenticator.endSession()
+      repositoryChange = repositoryObservations.pause()
     }
+    repositoryChange?.let { repositoryObservations.resumeWhenReady(it, OctopusSDK.isInitialisedFlow) }
     // Start observing reactive events after SDK initialization succeeds
     if (success) {
       startObservingReactiveEvents()
@@ -127,13 +121,13 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
    */
   @ReactMethod
   fun registerBridgeShareTokenProvider(promise: Promise) {
-    BridgeShareTokenBroker.registerProvider()
+    eventEmitter.whenCurrent { BridgeShareTokenBroker.registerProvider() }
     promise.resolve(null)
   }
 
   @ReactMethod
   fun unregisterBridgeShareTokenProvider(promise: Promise) {
-    BridgeShareTokenBroker.unregisterProvider()
+    eventEmitter.whenCurrent { BridgeShareTokenBroker.unregisterProvider() }
     promise.resolve(null)
   }
 
@@ -191,14 +185,7 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
 
   @ReactMethod
   fun updateNotSeenNotificationsCount(promise: Promise) {
-    coroutineScope.launch {
-      try {
-        OctopusSDK.updateNotSeenNotificationsCount()
-        promise.resolve(null)
-      } catch (e: Exception) {
-        promise.reject("UPDATE_ERROR", e.message ?: "Failed to update notification count", e)
-      }
-    }
+    coroutineScope.launch { refreshNotificationCount(promise, OctopusSDK::updateNotSeenNotificationsCount) }
   }
 
   @ReactMethod
@@ -414,26 +401,24 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
       promise.reject("INVALID_ARGS", "One of profileId or clientUserId is required", null)
       return
     }
-    communityDataJob?.cancel()
-    val flow = if (profileId != null) {
-      OctopusSDK.communityDataFlow(profileId)
-    } else {
-      OctopusSDK.communityDataFlowByClientUserId(clientUserId!!)
+    if (!OctopusSDK.isInitialised) {
+      promise.reject("START_OBSERVING_COMMUNITY_DATA_ERROR", "SDK not initialized. Call initialize() first.", null)
+      return
     }
-    // Only one observation is active at a time on this bridge: starting a new one replaces
-    // whichever member was previously being observed. See startObservingCommunityData.ts.
-    communityDataJob = coroutineScope.launch {
-      flow.collect { data ->
-        eventEmitter.emitCommunityDataChanged(data)
-      }
+    try {
+      repositoryObservations.start(null, {
+        if (profileId != null) OctopusSDK.communityDataFlow(profileId)
+        else OctopusSDK.communityDataFlowByClientUserId(clientUserId!!)
+      }, eventEmitter::emitCommunityDataChanged)
+      promise.resolve(null)
+    } catch (e: Exception) {
+      promise.reject("START_OBSERVING_COMMUNITY_DATA_ERROR", e.message ?: "Failed to observe community data", e)
     }
-    promise.resolve(null)
   }
 
   @ReactMethod
   fun stopObservingCommunityData(promise: Promise) {
-    communityDataJob?.cancel()
-    communityDataJob = null
+    repositoryObservations.remove(null)
     promise.resolve(null)
   }
 
@@ -447,25 +432,20 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
    * time it attaches. This is the React Native counterpart of the Flutter plugin re-sending its
    * snapshot from `onListen`.
    *
-   * Emits nothing for a channel that has never produced a value; [OctopusSDK.isInitialised] is
-   * always available, so that one is always emitted.
-   *
-   * Runs on [coroutineScope], i.e. the same main dispatcher the collectors write the cached values
-   * from. A `@ReactMethod` is called on the native-modules thread, so reading the caches there
-   * would race the collectors: the snapshot could carry a value already superseded by a live event
-   * and reach JS *after* it, and JS overwrites its cache unconditionally. Hopping onto the
-   * collectors' dispatcher serialises the read and the emission against them.
+   * Emit the active collectors' values on their dispatcher before resolving the JS promise.
    */
   @ReactMethod
   fun requestStateSnapshot(promise: Promise) {
     coroutineScope.launch {
-      eventEmitter.emitIsInitialisedChanged(OctopusSDK.isInitialised)
-      if (hasProfile) {
-        eventEmitter.emitProfileChanged(lastProfile)
+      val initialised = OctopusSDK.isInitialised
+      eventEmitter.emitIsInitialisedChanged(initialised)
+      if (initialised) {
+        val state = sessionState
+        eventEmitter.emitProfileChanged(state.profile)
+        eventEmitter.emitGroupsChanged(state.groups)
+        eventEmitter.emitConnectionStateChanged(state.connection)
       }
-      lastGroups?.let { eventEmitter.emitGroupsChanged(it) }
-      lastConnectionState?.let { eventEmitter.emitConnectionStateChanged(it) }
-      promise.resolve(null)
+      promise.resolve(initialised)
     }
   }
 
@@ -664,23 +644,29 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
       promise.reject("SWITCH_COMMUNITY_ERROR", "connectionMode is required", null)
       return
     }
-    ssoAuthenticator.endSession()
+    val cleanupPictures = ssoAuthenticator.endSessionWithPictureCleanup()
     coroutineScope.launch {
+      var repositoryChange: Long? = null
       try {
         val connectionMode = sdkInitializer.parseConnectionMode(options)
         val apiServer = sdkInitializer.parseApiServer(options)
         sdkInitializer.declareSdkFamily(options)
+        val clearsProfile = OctopusSDK.isInitialised
+        repositoryChange = repositoryObservations.pause()
         OctopusSDK.switchCommunity(
           context = reactApplicationContext,
           apiKey = apiKey,
           connectionMode = connectionMode,
           apiServer = apiServer
         )
+        if (clearsProfile) cleanupPictures()
         sdkInitializer.rememberConfiguration(reactApplicationContext, apiKey, connectionMode, apiServer)
         startObservingReactiveEvents()
-        promise.resolve(null)
+        promise.resolve(if (clearsProfile) null else "cold")
       } catch (e: Exception) {
         promise.reject("SWITCH_COMMUNITY_ERROR", e.message ?: "Failed to switch community", e)
+      } finally {
+        repositoryChange?.let { repositoryObservations.resumeWhenReady(it, OctopusSDK.isInitialisedFlow) }
       }
     }
   }
@@ -691,28 +677,34 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
    */
   @ReactMethod
   fun reset(promise: Promise) {
-    ssoAuthenticator.endSession()
+    val cleanupPictures = ssoAuthenticator.endSessionWithPictureCleanup()
     coroutineScope.launch {
+      val repositoryChange = repositoryObservations.pause()
       try {
+        val clearsProfile = OctopusSDK.isInitialised
         OctopusSDK.reset()
+        if (clearsProfile) cleanupPictures()
         sdkInitializer.forgetConfiguration()
         promise.resolve(null)
       } catch (e: Exception) {
         promise.reject("RESET_ERROR", e.message ?: "Failed to reset the Octopus SDK", e)
+      } finally {
+        repositoryObservations.resumeWhenReady(repositoryChange, OctopusSDK.isInitialisedFlow)
       }
     }
   }
 
   /**
    * Fully stops the SDK and releases its resources — mirrors native `OctopusSDK.stop()`. The
-   * reactive collection jobs are deliberately left running: native `stop()` does not complete
-   * those Flows, it only makes them stop emitting until the SDK is initialised again (see its
-   * KDoc), so nothing here needs to cancel or restart them.
+   * SDK state flows suspend while stopped. Member and post flows capture retired repositories,
+   * so their observations end here, as they do on iOS.
    */
   @ReactMethod
   fun stop(promise: Promise) {
+    // stop releases the native container but keeps the profile and its local avatar URI on disk.
     ssoAuthenticator.endSession()
     try {
+      repositoryObservations.clear()
       OctopusSDK.stop()
       sdkInitializer.forgetConfiguration()
       promise.resolve(null)
@@ -860,9 +852,11 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
     startCommunityAccessDeniedReasonCollection()
     startEventsCollection()
     wireGroupAccessDeniedCallback()
-    startProfileCollection()
-    startGroupsCollection()
-    startConnectionStateCollection()
+    val state = SessionState()
+    sessionState = state
+    startProfileCollection(state)
+    startGroupsCollection(state)
+    startConnectionStateCollection(state)
   }
 
   /**
@@ -924,32 +918,31 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
     }
   }
 
-  private fun startProfileCollection() {
+  private fun startProfileCollection(replay: SessionState) {
     profileJob?.cancel()
     profileJob = coroutineScope.launch {
       OctopusSDK.profile.collect { profile ->
-        hasProfile = true
-        lastProfile = profile
+        replay.profile = profile
         eventEmitter.emitProfileChanged(profile)
       }
     }
   }
 
-  private fun startGroupsCollection() {
+  private fun startGroupsCollection(replay: SessionState) {
     groupsJob?.cancel()
     groupsJob = coroutineScope.launch {
       OctopusSDK.groups.collect { groups ->
-        lastGroups = groups
+        replay.groups = groups
         eventEmitter.emitGroupsChanged(groups)
       }
     }
   }
 
-  private fun startConnectionStateCollection() {
+  private fun startConnectionStateCollection(replay: SessionState) {
     connectionStateJob?.cancel()
     connectionStateJob = coroutineScope.launch {
       OctopusSDK.connectionState.collect { state ->
-        lastConnectionState = state
+        replay.connection = state
         eventEmitter.emitConnectionStateChanged(state)
       }
     }
@@ -979,6 +972,8 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
    * [ReactApplicationContext] — behind a flow that outlives them both.
    */
   override fun invalidate() {
+    eventEmitter.whenCurrent { OctopusEventEmitter.instance = null }
+    repositoryObservations.clear()
     ssoAuthenticator.dispose()
     coroutineScope.cancel()
     super.invalidate()
@@ -1042,59 +1037,38 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
     clientObjectId: String,
     promise: Promise
   ) {
-    clientObjectPostJobs.remove(observationId)?.cancel()
-    // Built before the coroutine and inside a try/catch. Calling this before initialize()
-    // throws; a synchronous throw out of a @ReactMethod is NOT turned into a promise
-    // rejection by React Native — it surfaces as a red box and the promise is never settled,
-    // so the `.catch` documented on addClientObjectRelatedPostListener would never run.
-    // Rejecting explicitly is what makes that contract true, and it matches the iOS
-    // `guard let octopus` branch, code string included.
-    val flow = try {
-      OctopusSDK.getClientObjectRelatedPostFlow(clientObjectId)
-    } catch (e: Exception) {
-      promise.reject(
-        "START_OBSERVING_CLIENT_OBJECT_POST_ERROR",
-        e.message ?: "Failed to start observing the client object related post",
-        e
-      )
+    if (!OctopusSDK.isInitialised) {
+      promise.reject("START_OBSERVING_CLIENT_OBJECT_POST_ERROR", "SDK not initialized. Call initialize() first.", null)
       return
     }
-    clientObjectPostJobs[observationId] = coroutineScope.launch {
-      try {
-        flow.collect { post ->
-          eventEmitter.emitClientObjectPostChanged(
-            observationId,
-            post?.let { ClientObjectBridge.serializeOctopusPost(it) }
-          )
-        }
-      } catch (e: CancellationException) {
-        // Ordinary teardown (stopObservingClientObjectRelatedPost, or a re-subscribe on the
-        // same id). Rethrow so cancellation keeps propagating — swallowing it would break
-        // structured concurrency and log an error for an unsubscribe.
-        throw e
-      } catch (e: Exception) {
-        android.util.Log.e(NAME, "Client object post observation failed", e)
+    try {
+      repositoryObservations.start(observationId, {
+        OctopusSDK.getClientObjectRelatedPostFlow(clientObjectId)
+      }) { post ->
+        eventEmitter.emitClientObjectPostChanged(observationId, post?.let { ClientObjectBridge.serializeOctopusPost(it) })
       }
+      promise.resolve(null)
+    } catch (e: Exception) {
+      promise.reject("START_OBSERVING_CLIENT_OBJECT_POST_ERROR", e.message ?: "Failed to observe the client object post", e)
     }
-    promise.resolve(null)
   }
 
   /** Tears down the observation started under [observationId]. Unknown ids are a no-op. */
   @ReactMethod
   fun stopObservingClientObjectRelatedPost(observationId: String, promise: Promise) {
-    clientObjectPostJobs.remove(observationId)?.cancel()
+    repositoryObservations.remove(observationId)
     promise.resolve(null)
   }
 
   @ReactMethod
   fun registerNavigateToClientObjectCallback(promise: Promise) {
-    ClientObjectBridge.registerNavigateCallback()
+    eventEmitter.whenCurrent { ClientObjectBridge.registerNavigateCallback() }
     promise.resolve(null)
   }
 
   @ReactMethod
   fun unregisterNavigateToClientObjectCallback(promise: Promise) {
-    ClientObjectBridge.unregisterNavigateCallback()
+    eventEmitter.whenCurrent { ClientObjectBridge.unregisterNavigateCallback() }
     promise.resolve(null)
   }
 
@@ -1107,6 +1081,23 @@ class OctopusReactModule(reactContext: ReactApplicationContext) :
   init {
     OctopusEventEmitter.instance = eventEmitter
     startIsInitialisedCollection()
+  }
+}
+
+internal suspend fun refreshNotificationCount(
+  promise: Promise,
+  fetch: suspend () -> OctopusResult<Int, Nothing>
+) {
+  try {
+    when (val result = fetch()) {
+      is OctopusResult.Success -> promise.resolve(null)
+      is OctopusResult.Failure -> {
+        val error = (result as? OctopusResult.Failure.StatusError)?.exception
+        promise.reject("UPDATE_ERROR", "Failed to update notification count", error)
+      }
+    }
+  } catch (e: Exception) {
+    promise.reject("UPDATE_ERROR", e.message ?: "Failed to update notification count", e)
   }
 }
 

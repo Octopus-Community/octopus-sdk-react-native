@@ -71,22 +71,29 @@ class OctopusBridgeShareTokenBroker {
   func unregisterProvider() {
     lock.lock()
     providerRegistered = false
+    let requests = takeRequests(tokenProviderId: nil)
     lock.unlock()
-
-    cancelRequests(tokenProviderId: nil)
+    for pending in requests {
+      settle(pending, with: nil)
+    }
   }
 
   /// Releases unanswered requests belonging to a completed call (or the global signer).
   func cancelRequests(tokenProviderId: String?) {
     lock.lock()
-    let requestIds = pendingRequests.compactMap { key, pending in
-      pending.tokenProviderId == tokenProviderId ? key : nil
-    }
-    let requests = requestIds.compactMap { pendingRequests.removeValue(forKey: $0) }
+    let requests = takeRequests(tokenProviderId: tokenProviderId)
     lock.unlock()
     for pending in requests {
       settle(pending, with: nil)
     }
+  }
+
+  // Caller holds lock, so unregister also removes the requests of that registration.
+  private func takeRequests(tokenProviderId: String?) -> [PendingRequest] {
+    let requestIds = pendingRequests.compactMap { key, pending in
+      pending.tokenProviderId == tokenProviderId ? key : nil
+    }
+    return requestIds.compactMap { pendingRequests.removeValue(forKey: $0) }
   }
 
   /// The closure handed to `OctopusPrefilledPost`'s `sign:` (and to
@@ -126,7 +133,10 @@ class OctopusBridgeShareTokenBroker {
     let requestId = UUID().uuidString
 
     return await withCheckedContinuation { continuation in
-      storePendingRequest(continuation, for: requestId, tokenProviderId: tokenProviderId)
+      guard storePendingRequest(continuation, for: requestId, tokenProviderId: tokenProviderId) else {
+        continuation.resume(returning: nil)
+        return
+      }
       eventManager?.emitBridgeShareTokenRequest(
         requestId: requestId, bridgeFingerprint: bridgeFingerprint, tokenProviderId: tokenProviderId
       )
@@ -166,12 +176,14 @@ class OctopusBridgeShareTokenBroker {
     _ continuation: CheckedContinuation<String?, Never>,
     for requestId: String,
     tokenProviderId: String?
-  ) {
+  ) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    guard tokenProviderId != nil || providerRegistered else { return false }
     pendingRequests[requestId] = PendingRequest(
       continuation: continuation, tokenProviderId: tokenProviderId
     )
+    return true
   }
 
   /// Records `task` as `requestId`'s timer, reporting whether the request was still pending.

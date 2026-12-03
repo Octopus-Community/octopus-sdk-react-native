@@ -38,6 +38,12 @@ describe('stop', () => {
     expect(isInitialised()).toBe(false);
   });
 
+  it('keeps a replacement session active when stopping its predecessor finishes', async () => {
+    mockStop.mockResolvedValue(false);
+    await stop();
+    expect(isInitialised()).toBe(true);
+  });
+
   it('does not flip isInitialised() when native module rejects', async () => {
     mockStop.mockRejectedValue(new Error('STOP_ERROR'));
     await expect(stop()).rejects.toThrow('STOP_ERROR');

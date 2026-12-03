@@ -1,7 +1,7 @@
 // Parity wave — lifecycle
 import { OctopusReactNativeSdk } from './internals/nativeModule';
 import { setIsInitialised } from './internals/initialisationState';
-import { publishIsInitialised } from './internals/stateChannels';
+import { prepareStoppedState } from './internals/stateChannels';
 
 /**
  * Fully stops the Octopus SDK: disconnects the current user and releases every native
@@ -15,12 +15,12 @@ import { publishIsInitialised } from './internals/stateChannels';
  *   native teardown to run underneath — iOS has no native `stop` primitive, so this call
  *   is a best-effort approximation: disconnect the user, then release the bridge's own SDK
  *   instance).
- * - On Android, the reactive collection jobs (notification counts, community-access state,
- *   SDK events, …) are deliberately left running: native `OctopusSDK.stop()` does not
- *   complete those Flows, it only makes them stop emitting until the SDK is initialised
- *   again, so nothing needs to be cancelled or restarted on this side either.
+ * - On Android, SDK-wide collections (notification counts, community-access state and SDK
+ *   events) stop emitting until the SDK is initialised again. Both platforms cancel targeted
+ *   member and post observations. Start those again after creating the next session.
  *
- * Once this resolves, {@link addIsInitialisedListener} subscribers receive `false`.
+ * Once this resolves, the cached profile is null, the groups are empty, and the user is
+ * disconnected. State listeners receive the cleared values, including `false` for initialisation.
  *
  * @returns A promise that resolves when the SDK has stopped.
  * @throws An error if the call fails.
@@ -29,14 +29,9 @@ import { publishIsInitialised } from './internals/stateChannels';
  * @see {@link reset}
  */
 export async function stop(): Promise<void> {
-  await OctopusReactNativeSdk.stop();
+  const publishStoppedState = prepareStoppedState();
+  // A new iOS instance may have started while the previous user's disconnect was pending.
+  if ((await OctopusReactNativeSdk.stop()) === false) return;
   setIsInitialised(false);
-  // Parity wave — state streams: mirror `initialize()`. iOS never emits
-  // `isInitialisedChanged` on `stop()` (it only emits from `startObservingReactiveEvents`
-  // and the snapshot), so without this publish an iOS `addIsInitialisedListener`
-  // subscriber never observes the stop. Android does emit through its lifetime collector,
-  // asynchronously and with no ordering guarantee against this promise — publishing here
-  // makes the transition deterministic on both, and the native duplicate is collapsed by
-  // the channel's `equals`.
-  publishIsInitialised(false);
+  publishStoppedState();
 }

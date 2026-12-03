@@ -12,12 +12,14 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   // MARK: - Properties
 
   private var octopusSDK: OctopusSDK?
-  private lazy var uiManager = OctopusUIManager()
+  private let uiManager = OctopusUIManager()
   private lazy var eventManager = OctopusEventManager(bridge: bridge)
   private let sdkInitializer = OctopusSDKInitializer()
   // Snapshot of the last successful initialization, retained through stop/community switches.
   private var initializedAppManagedAudioSession = false
-  private var ssoAuthenticator: OctopusSSOAuthenticator?
+  private var ssoAuthenticator: OctopusSSOAuthenticator? {
+    didSet { oldValue?.endSession {} }
+  }
   private lazy var bridgeShareTokenBroker = OctopusBridgeShareTokenBroker(
     eventManager: eventManager
   )
@@ -28,6 +30,8 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   private var uiConfiguration: OctopusUIConfiguration?
   private var topAppBar: OctopusTopAppBarConfig?
   private var cancellables = Set<AnyCancellable>()
+  // Member/post publishers capture repositories, which switchCommunity replaces in place.
+  private let observationSDK = CurrentValueSubject<OctopusSDK?, Never>(nil)
   private var communityDataCancellable: AnyCancellable?
 
   // Parity wave — client-object bridge
@@ -52,58 +56,116 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     return false
   }
 
+  // Each native SDK instance uses the same persistent stores. Admit a replacement only
+  // after the preceding session has finished its writes and dismissed its presentation.
+  private typealias SessionWork = @MainActor (@escaping () -> Void) -> Void
+  private var sessionBusy = false
+  private var pendingSessionWork: [SessionWork] = []
+
+  private func enqueueSessionWork(_ work: @escaping SessionWork) {
+    let enqueue = { @MainActor in
+      self.pendingSessionWork.append(work)
+      if !self.sessionBusy { self.runNextSessionWork() }
+    }
+    // Keep the bridge's serial call order when a host calls initialize and openUI back to back.
+    if Thread.isMainThread { MainActor.assumeIsolated(enqueue) }
+    else { DispatchQueue.main.sync { enqueue() } }
+  }
+
+  @MainActor private func runNextSessionWork() {
+    guard !pendingSessionWork.isEmpty else {
+      sessionBusy = false
+      return
+    }
+    sessionBusy = true
+    let work = pendingSessionWork.removeFirst()
+    work { DispatchQueue.main.async { self.runNextSessionWork() } }
+  }
+
+  private func performTransition(
+    _ resolve: @escaping RCTPromiseResolveBlock,
+    _ reject: @escaping RCTPromiseRejectBlock,
+    _ work: @escaping @MainActor (@escaping RCTPromiseResolveBlock, @escaping RCTPromiseRejectBlock) -> Void
+  ) {
+    enqueueSessionWork { finish in
+      work({ value in resolve(value); finish() },
+           { code, message, error in reject(code, message, error); finish() })
+    }
+  }
+
   // MARK: - Initialization
 
   @objc(initialize:withResolver:withRejecter:)
   func initialize(options: [String: Any], resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) -> Void {
-    do {
-      // Drop any sinks attached to a previous SDK instance before creating new ones.
-      cancellables.removeAll()
+    performTransition(resolve, reject) { [self] resolve, reject in
+      @MainActor func install() {
+        do {
+          let replacement = try sdkInitializer.initialize(options: options, eventManager: eventManager)
+          cancellables.removeAll()
+          self.octopusSDK = replacement
+          self.initializedAppManagedAudioSession = options["appManagedAudioSession"] as? Bool ?? false
+          self.ssoAuthenticator = OctopusSSOAuthenticator(octopusSDK: replacement, eventManager: eventManager)
+          self.theme = sdkInitializer.parseTheme(from: options)
+          self.logoSource = sdkInitializer.getLogoSource(from: options)
+          self.iconSources = sdkInitializer.getIconSources(from: options)
+          self.fontConfiguration = sdkInitializer.getFontConfiguration(from: options)
+          self.uiConfiguration = sdkInitializer.parseUIConfiguration(from: options)
+          self.topAppBar = sdkInitializer.parseTopAppBar(from: options)
 
-      self.octopusSDK = try sdkInitializer.initialize(options: options, eventManager: eventManager)
-      self.initializedAppManagedAudioSession = options["appManagedAudioSession"] as? Bool ?? false
-      self.ssoAuthenticator = OctopusSSOAuthenticator(octopusSDK: self.octopusSDK!, eventManager: eventManager)
-      self.theme = sdkInitializer.parseTheme(from: options)
-      self.logoSource = sdkInitializer.getLogoSource(from: options)
-      self.iconSources = sdkInitializer.getIconSources(from: options)
-      self.fontConfiguration = sdkInitializer.getFontConfiguration(from: options)
-      self.uiConfiguration = sdkInitializer.parseUIConfiguration(from: options)
-      self.topAppBar = sdkInitializer.parseTopAppBar(from: options)
+          // Start observing reactive events after SDK initialization
+          startObservingReactiveEvents()
+          // Re-apply a navigate-to-client-object registration made before the SDK existed.
+          applyNavigateToClientObjectCallback()
 
-      // Start observing reactive events after SDK initialization
-      startObservingReactiveEvents()
-      // Re-apply a navigate-to-client-object registration made before the SDK existed.
-      applyNavigateToClientObjectCallback()
-
-      resolve(nil)
-    } catch InitializationError.invalidConnectionModeType {
-      reject("INITIALIZE_ERROR", InitializationError.invalidConnectionModeType.localizedDescription, nil)
-    } catch {
-      reject("INITIALIZE_ERROR", "Failed to initialize Octopus SDK: \(error.localizedDescription)", error)
+          observationSDK.send(replacement)
+          resolve(nil)
+        } catch InitializationError.invalidConnectionModeType {
+          reject("INITIALIZE_ERROR", InitializationError.invalidConnectionModeType.localizedDescription, nil)
+        } catch {
+          reject("INITIALIZE_ERROR", "Failed to initialize Octopus SDK: \(error.localizedDescription)", error)
+        }
+      }
+      if let previous = ssoAuthenticator {
+        let drained = previous.endSession {}
+        Task { @MainActor in
+          _ = await drained.result
+          install()
+        }
+      } else {
+        install()
+      }
     }
   }
 
   // MARK: - User authentication
 
+  private func endSSOSession(_ transition: @escaping () async throws -> Void) -> Task<Void, Error> {
+    if let ssoAuthenticator { return ssoAuthenticator.endSession(transition) }
+    return Task { try await transition() }
+  }
+
   @objc(connectUser:withResolver:withRejecter:)
   func connectUser(params: [String: Any], resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) -> Void {
-    guard let authenticator = ssoAuthenticator else {
-      reject("CONNECT_USER_ERROR", "SDK not initialized. Call initialize() first.", nil)
-      return
-    }
+    enqueueSessionWork { [self] finish in
+      defer { finish() }
+      guard let authenticator = ssoAuthenticator else {
+        reject("CONNECT_USER_ERROR", "SDK not initialized. Call initialize() first.", nil)
+        return
+      }
 
-    Task {
-      do {
-        try await authenticator.connectUser(params: params)
-        resolve(nil)
-      } catch let error as ConnectUserBridgeError {
-        // Classified failure: reject with the shared code so JS can tell a ban from a bad token.
-        reject(error.code, error.message, error)
-      } catch {
-        reject("CONNECT_USER_ERROR", "Failed to connect user: \(error.localizedDescription)", error)
+      let generation = authenticator.generation
+      Task {
+        do {
+          try await authenticator.connectUser(params: params, generation: generation)
+          resolve(nil)
+        } catch let error as ConnectUserBridgeError {
+          // Classified failure: reject with the shared code so JS can tell a ban from a bad token.
+          reject(error.code, error.message, error)
+        } catch {
+          reject("CONNECT_USER_ERROR", "Failed to connect user: \(error.localizedDescription)", error)
+        }
       }
     }
-
   }
 
   @objc(completeUserTokenRequest:withToken:withResolver:withRejecter:)
@@ -166,28 +228,28 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
 
   @objc(disconnectUser:withRejecter:)
   func disconnectUser(resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) -> Void {
-    guard let authenticator = ssoAuthenticator else {
-      reject("DISCONNECT_USER_ERROR", "SDK not initialized. Call initialize() first.", nil)
-      return
-    }
+    performTransition(resolve, reject) { [self] resolve, reject in
+      guard let authenticator = ssoAuthenticator else {
+        reject("DISCONNECT_USER_ERROR", "SDK not initialized. Call initialize() first.", nil)
+        return
+      }
 
-    do {
-      try authenticator.disconnectUser()
-      resolve(nil)
-    } catch {
-      reject("DISCONNECT_USER_ERROR", "Failed to disconnect user: \(error.localizedDescription)", error)
+      let operation = authenticator.disconnectUser()
+      Task {
+        do {
+          try await operation.value
+          resolve(nil)
+        } catch {
+          reject("DISCONNECT_USER_ERROR", "Failed to disconnect user: \(error.localizedDescription)", error)
+        }
+      }
     }
-
   }
 
   // MARK: - UI management
 
   @objc(openUI:withResolver:withRejecter:)
   func openUI(options: NSDictionary?, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) -> Void {
-    guard let octopus = octopusSDK else {
-      reject("OPEN_UI_ERROR", "SDK not initialized. Call initialize() first.", nil)
-      return
-    }
 
     let interceptUrls = (options as? [String: Any])?["interceptUrls"] as? Bool ?? false
     let interceptProfileTaps =
@@ -257,25 +319,20 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     let navigationMode = decodeNavigationMode(
       (options as? [String: Any])?["navigationMode"] as? String
     )
-    let navBarLeadingAction = decodeNavBarLeadingAction(
-      (options as? [String: Any])?["navBarLeadingAction"] as? String,
-      onTap: { [weak self] in
-        self?.eventManager.emitFullscreenBackRequested()
-        try? self?.uiManager.closeUI()
+    enqueueSessionWork { finish in
+      defer { finish() }
+      guard let octopus = self.octopusSDK else {
+        reject("OPEN_UI_ERROR", "SDK not initialized. Call initialize() first.", nil)
+        return
       }
-    )
-
-    DispatchQueue.main.async {
-      do {
-        if interceptUrls {
-          octopus.set(onNavigateToURLCallback: { [weak self] url in
-            self?.eventManager.emitNavigateToUrl(url: url.absoluteString)
-            return .handledByApp
-          })
-        } else {
-          octopus.set(onNavigateToURLCallback: nil)
+      let navBarLeadingAction = self.decodeNavBarLeadingAction(
+        (options as? [String: Any])?["navBarLeadingAction"] as? String,
+        onTap: { [weak self] in
+          self?.eventManager.emitFullscreenBackRequested()
+          try? self?.uiManager.closeUI()
         }
-        self.applyProfileTapInterception(interceptProfileTaps, on: octopus)
+      )
+      do {
         try self.uiManager.openUI(
           octopus: octopus,
           theme: self.theme,
@@ -283,6 +340,9 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
           iconSources: self.iconSources,
           fontConfiguration: self.fontConfiguration,
           uiConfiguration: self.uiConfiguration,
+          applyInterception: { [weak self] in
+            self?.applyInterception(urls: interceptUrls, profileTaps: interceptProfileTaps, on: octopus)
+          },
           notificationUserInfo: notificationUserInfo,
           topAppBar: self.topAppBar,
           initialScreen: initialScreen,
@@ -322,7 +382,7 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   /// `OctopusUIView` needs and `openUI` does not: `OctopusHomeScreen` only shows its native
   /// default leading icon when `presentationMode.wrappedValue.isPresented` — true for
   /// `openUI`'s modally-presented `UIHostingController`, but false for an embedded view that
-  /// has a host exit: `OctopusEmbeddedHostingController` hides the host's presentation from
+  /// has a host exit: `OctopusHostingController` hides the host's presentation from
   /// SwiftUI then. Without this backfill, `showBackButton: true` would render no icon at all
   /// on the embedded view.
   /// Matches the Flutter iOS bridge's own backfill for the same reason.
@@ -384,6 +444,18 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     }
   }
 
+  private func applyInterception(urls: Bool, profileTaps: Bool, on octopus: OctopusSDK) {
+    if urls {
+      octopus.set(onNavigateToURLCallback: { [weak self] url in
+        self?.eventManager.emitNavigateToUrl(url: url.absoluteString)
+        return .handledByApp
+      })
+    } else {
+      octopus.set(onNavigateToURLCallback: nil)
+    }
+    applyProfileTapInterception(profileTaps, on: octopus)
+  }
+
   /// Wires — or unwires — the Unified Profile callbacks on the native SDK.
   ///
   /// Both callbacks are keyed on the same host opt-in (`interceptProfileTaps`), and the opt-in
@@ -413,8 +485,9 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   }
 
   /// Called by OctopusUIViewManager's container view to embed the native UI (non-fullscreen).
+  @MainActor
   @objc func addEmbeddedView(
-    containerView: UIView,
+    containerView: OctopusEmbeddedContainerView,
     interceptUrls: Bool,
     interceptProfileTaps: Bool,
     notification: [String: Any]? = nil,
@@ -430,16 +503,6 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     onBackTap: (() -> Void)? = nil
   ) {
     guard let octopus = octopusSDK else { return }
-    if interceptUrls {
-      octopus.set(onNavigateToURLCallback: { [weak self] url in
-        self?.eventManager.emitNavigateToUrl(url: url.absoluteString)
-        return .handledByApp
-      })
-    } else {
-      octopus.set(onNavigateToURLCallback: nil)
-    }
-    applyProfileTapInterception(interceptProfileTaps, on: octopus)
-
     var notificationUserInfo: [AnyHashable: Any]? = nil
     if let rawPayload = notification?["rawPayload"] as? [String: Any], !rawPayload.isEmpty {
       var converted: [AnyHashable: Any] = [:]
@@ -498,10 +561,9 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     )
     // A root post editor with a host exit closes through the host on publish, like on
     // Android: the native editor's own close after a publish is neutralized by
-    // `OctopusEmbeddedHostingController` (it would dismiss or pop the host's controller).
-    if leadingAction != nil, case .home(.createPost) = initialScreen,
-       let container = containerView as? OctopusEmbeddedContainerView {
-      container.routePublishToBackRequested(
+    // `OctopusHostingController` (it would dismiss or pop the host's controller).
+    if leadingAction != nil, case .home(.createPost) = initialScreen {
+      containerView.routePublishToBackRequested(
         octopus.eventPublisher
           .compactMap { event -> Void? in
             if case .postCreated = event { return () }
@@ -519,7 +581,9 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
       iconSources: iconSources,
       fontConfiguration: fontConfiguration,
       uiConfiguration: uiConfiguration,
-      interceptUrls: interceptUrls,
+      applyInterception: { [weak self] in
+        self?.applyInterception(urls: interceptUrls, profileTaps: interceptProfileTaps, on: octopus)
+      },
       notificationUserInfo: notificationUserInfo,
       topAppBar: mergedTopAppBar(
         titleOverride: navBarTitle,
@@ -840,6 +904,19 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     }
   }
 
+  private func observeRepository<Value>(
+    _ publisher: @escaping (OctopusSDK) -> AnyPublisher<Value, Never>,
+    receiveValue: @escaping (Value) -> Void
+  ) -> AnyCancellable {
+    observationSDK
+      .map { sdk -> AnyPublisher<Value, Never> in
+        guard let sdk else { return Empty().eraseToAnyPublisher() }
+        return publisher(sdk).receive(on: DispatchQueue.main).eraseToAnyPublisher()
+      }
+      .switchToLatest()
+      .sink(receiveValue: receiveValue)
+  }
+
   @objc(startObservingCommunityData:clientUserId:withResolver:withRejecter:)
   func startObservingCommunityData(
     profileId: String?,
@@ -847,28 +924,28 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) -> Void {
-    guard let octopus = octopusSDK else {
-      reject("START_OBSERVING_COMMUNITY_DATA_ERROR", "SDK not initialized. Call initialize() first.", nil)
-      return
-    }
-    let publisher: AnyPublisher<OctopusCommunityData?, Never>
-    if let profileId, !profileId.isEmpty {
-      publisher = octopus.communityDataPublisher(profileId: profileId)
-    } else if let clientUserId, !clientUserId.isEmpty {
-      publisher = octopus.communityDataPublisher(clientUserId: clientUserId)
-    } else {
-      reject("INVALID_ARGS", "One of profileId or clientUserId is required", nil)
-      return
-    }
-    // A new subscription replaces any previous one — only one observation is ever active,
-    // mirroring the Android bridge's single-`Job` behavior.
-    communityDataCancellable?.cancel()
-    communityDataCancellable = publisher
-      .receive(on: DispatchQueue.main)
-      .sink { [weak self] data in
+    DispatchQueue.main.async { [self] in
+      guard octopusSDK != nil else {
+        reject("START_OBSERVING_COMMUNITY_DATA_ERROR", "SDK not initialized. Call initialize() first.", nil)
+        return
+      }
+      let publisher: (OctopusSDK) -> AnyPublisher<OctopusCommunityData?, Never>
+      if let profileId, !profileId.isEmpty {
+        publisher = { $0.communityDataPublisher(profileId: profileId) }
+      } else if let clientUserId, !clientUserId.isEmpty {
+        publisher = { $0.communityDataPublisher(clientUserId: clientUserId) }
+      } else {
+        reject("INVALID_ARGS", "One of profileId or clientUserId is required", nil)
+        return
+      }
+      // A new subscription replaces any previous one — only one observation is ever active,
+      // mirroring the Android bridge's single-`Job` behavior.
+      communityDataCancellable?.cancel()
+      communityDataCancellable = observeRepository(publisher) { [weak self] data in
         self?.eventManager.emitCommunityDataChanged(data: data)
       }
-    resolve(nil)
+      resolve(nil)
+    }
   }
 
   @objc(stopObservingCommunityData:withRejecter:)
@@ -876,9 +953,11 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) -> Void {
-    communityDataCancellable?.cancel()
-    communityDataCancellable = nil
-    resolve(nil)
+    DispatchQueue.main.async { [self] in
+      communityDataCancellable?.cancel()
+      communityDataCancellable = nil
+      resolve(nil)
+    }
   }
 
   // MARK: - Debug overrides (testing only)
@@ -1042,10 +1121,6 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) -> Void {
-    guard let octopus = octopusSDK else {
-      reject("NAVIGATE_TO_CREATE_POST_ERROR", "SDK not initialized. Call initialize() first.", nil)
-      return
-    }
     // Flat `ctaUrl` / `ctaLabel` / `ctaLabelLanguage` / `ctaLabelTexts` top-level keys — not a
     // nested `cta` dictionary. See `src/internals/prefilledPost.ts`, which always sends these
     // flat (mirrors the Android bridge's `RawPrefilledPost.read`).
@@ -1071,10 +1146,12 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
       return
     }
 
-    DispatchQueue.main.async {
-      // Prefilled-post navigation never intercepts URLs — matches the Android bridge's default
-      // for this flow.
-      octopus.set(onNavigateToURLCallback: nil)
+    enqueueSessionWork { finish in
+      defer { finish() }
+      guard let octopus = self.octopusSDK else {
+        reject("NAVIGATE_TO_CREATE_POST_ERROR", "SDK not initialized. Call initialize() first.", nil)
+        return
+      }
       do {
         try self.uiManager.openUI(
           octopus: octopus,
@@ -1083,6 +1160,9 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
           iconSources: self.iconSources,
           fontConfiguration: self.fontConfiguration,
           uiConfiguration: self.uiConfiguration,
+          applyInterception: { [weak self] in
+            self?.applyInterception(urls: false, profileTaps: false, on: octopus)
+          },
           topAppBar: self.topAppBar,
           initialScreen: .home(.createPost(.init(prefilledPost: prefilledPost)))
         )
@@ -1099,49 +1179,66 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   ///
   /// - If an SDK instance already exists, this calls the native instance-level
   ///   `switchCommunity(apiKey:connectionMode:configuration:)`, which reuses the same
-  ///   instance and re-registers its publishers — existing observers stay attached, no
-  ///   `startObservingReactiveEvents()` re-wiring needed.
+  ///   instance and re-registers its state publishers. Rebind targeted observations to its
+  ///   new repositories once the switch succeeds.
   /// - If no SDK instance exists yet (never initialized, or after `stop()`), this cold-starts
   ///   one exactly like `initialize()` does, minus the theme/logo/UI parsing that
   ///   `switchCommunity`'s params don't carry.
   @objc(switchCommunity:withResolver:withRejecter:)
   func switchCommunity(params: [String: Any], resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) -> Void {
-    guard let apiKey = params["apiKey"] as? String else {
-      reject("SWITCH_COMMUNITY_ERROR", "apiKey is required", nil)
-      return
-    }
-    guard let connectionModeMap = params["connectionMode"] as? [String: Any] else {
-      reject("SWITCH_COMMUNITY_ERROR", "connectionMode is required", nil)
-      return
-    }
-
-    do {
-      var options = params
-      options["appManagedAudioSession"] = initializedAppManagedAudioSession
-      let connectionMode = try sdkInitializer.parseConnectionMode(from: connectionModeMap, eventManager: eventManager)
-      let configuration = try sdkInitializer.parseConfiguration(from: options)
-
-      try sdkInitializer.declareSdkFamily(options: options)
-      guard let octopus = octopusSDK else {
-        // Cold start: no instance to call switchCommunity on yet.
-        cancellables.removeAll()
-        octopusSDK = try sdkInitializer.initialize(options: options, eventManager: eventManager)
-        ssoAuthenticator = OctopusSSOAuthenticator(octopusSDK: octopusSDK!, eventManager: eventManager)
-        startObservingReactiveEvents()
-        resolve(nil)
+    performTransition(resolve, reject) { [self] resolve, reject in
+      guard let apiKey = params["apiKey"] as? String else {
+        reject("SWITCH_COMMUNITY_ERROR", "apiKey is required", nil)
+        return
+      }
+      guard let connectionModeMap = params["connectionMode"] as? [String: Any] else {
+        reject("SWITCH_COMMUNITY_ERROR", "connectionMode is required", nil)
         return
       }
 
-      Task {
-        do {
-          try await octopus.switchCommunity(apiKey: apiKey, connectionMode: connectionMode, configuration: configuration)
-          resolve(nil)
-        } catch {
-          reject("SWITCH_COMMUNITY_ERROR", error.localizedDescription, error)
+      do {
+        var options = params
+        options["appManagedAudioSession"] = initializedAppManagedAudioSession
+        let connectionMode = try sdkInitializer.parseConnectionMode(from: connectionModeMap, eventManager: eventManager)
+        let configuration = try sdkInitializer.parseConfiguration(from: options)
+
+        try sdkInitializer.declareSdkFamily(options: options)
+        guard let octopus = octopusSDK, ssoAuthenticator != nil else {
+          // Cold start: no instance to call switchCommunity on yet.
+          octopusSDK = try sdkInitializer.initialize(options: options, eventManager: eventManager)
+          cancellables.removeAll()
+          ssoAuthenticator = OctopusSSOAuthenticator(octopusSDK: octopusSDK!, eventManager: eventManager)
+          startObservingReactiveEvents()
+          observationSDK.send(octopusSDK)
+          resolve("cold")
+          return
         }
+
+        // The authenticator serializes transitions for this instance. Rebuilding the bridge's
+        // SDK while one is suspended must publish the replacement immediately.
+        let operation = endSSOSession { @MainActor in
+          guard self.octopusSDK === octopus else { throw CancellationError() }
+          self.observationSDK.send(nil)
+          defer {
+            if self.octopusSDK === octopus && self.ssoAuthenticator != nil {
+              self.observationSDK.send(octopus)
+            }
+          }
+          try await octopus.switchCommunity(apiKey: apiKey, connectionMode: connectionMode, configuration: configuration)
+        }
+        Task { @MainActor in
+          do {
+            try await operation.value
+            guard self.octopusSDK === octopus && self.ssoAuthenticator != nil else { throw CancellationError() }
+          } catch {
+            reject("SWITCH_COMMUNITY_ERROR", error.localizedDescription, error)
+            return
+          }
+          resolve(nil)
+        }
+      } catch {
+        reject("SWITCH_COMMUNITY_ERROR", error.localizedDescription, error)
       }
-    } catch {
-      reject("SWITCH_COMMUNITY_ERROR", error.localizedDescription, error)
     }
   }
 
@@ -1155,16 +1252,19 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   /// `reset()`'s TSDoc ("resolves when the reset completes").
   @objc(reset:withRejecter:)
   func reset(resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) -> Void {
-    guard let octopus = octopusSDK else {
-      resolve(nil)
-      return
-    }
-    Task {
-      do {
-        try await octopus.disconnectUser()
+    performTransition(resolve, reject) { [self] resolve, reject in
+      guard let octopus = octopusSDK else {
         resolve(nil)
-      } catch {
-        reject("RESET_ERROR", error.localizedDescription, error)
+        return
+      }
+      let operation = endSSOSession { try await octopus.disconnectUser() }
+      Task {
+        do {
+          try await operation.value
+          resolve(nil)
+        } catch {
+          reject("RESET_ERROR", error.localizedDescription, error)
+        }
       }
     }
   }
@@ -1179,29 +1279,29 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   /// fire-and-forget sync one.
   @objc(stop:withRejecter:)
   func stop(resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) -> Void {
-    guard let octopus = octopusSDK else {
-      cleanup()
-      ssoAuthenticator = nil
-      resolve(nil)
-      return
-    }
-    Task {
-      do {
-        try await octopus.disconnectUser()
-      } catch {
-        // Matches the previous fire-and-forget behaviour's intent for `stop()`: teardown must
-        // still happen even if the disconnect itself failed (e.g. already disconnected), so
-        // this is logged-and-continued rather than rejected — the same "log, don't propagate"
-        // choice the native fire-and-forget overload made internally.
-        NSLog("[OctopusReactNativeSdk] stop(): error while disconnecting user, tearing down anyway: \(error)")
+    performTransition(resolve, reject) { [self] resolve, reject in
+      guard let octopus = octopusSDK else {
+        cleanup { resolve(self.octopusSDK == nil) }
+        return
       }
-      cleanup()
-      // `cleanup()` (shared with `deinit`/`invalidate`) does not clear this — those callers
-      // don't need to, since the object is gone right after. Here the module survives the call,
-      // so a stale authenticator bound to the torn-down instance must not linger for the next
-      // `connectUser`.
+      let operation = endSSOSession { try await octopus.disconnectUser() }
       ssoAuthenticator = nil
-      resolve(nil)
+      Task { @MainActor in
+        do {
+          try await operation.value
+        } catch {
+          // Matches the previous fire-and-forget behaviour's intent for `stop()`: teardown must
+          // still happen even if the disconnect itself failed (e.g. already disconnected), so
+          // this is logged-and-continued rather than rejected — the same "log, don't propagate"
+          // choice the native fire-and-forget overload made internally.
+          NSLog("[OctopusReactNativeSdk] stop(): error while disconnecting user, tearing down anyway: \(error)")
+        }
+        guard self.octopusSDK === octopus else {
+          resolve(false)
+          return
+        }
+        cleanup { resolve(self.octopusSDK == nil) }
+      }
     }
   }
 
@@ -1394,25 +1494,26 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) -> Void {
-    guard let octopus = octopusSDK else {
-      reject(
-        "START_OBSERVING_CLIENT_OBJECT_POST_ERROR",
-        "SDK not initialized. Call initialize() first.",
-        nil
-      )
-      return
-    }
-    clientObjectPostCancellables.removeValue(forKey: observationId)?.cancel()
-    clientObjectPostCancellables[observationId] = octopus
-      .getClientObjectRelatedPostPublisher(clientObjectId: clientObjectId)
-      .receive(on: DispatchQueue.main)
-      .sink { [weak self] post in
+    DispatchQueue.main.async { [self] in
+      guard octopusSDK != nil else {
+        reject(
+          "START_OBSERVING_CLIENT_OBJECT_POST_ERROR",
+          "SDK not initialized. Call initialize() first.",
+          nil
+        )
+        return
+      }
+      clientObjectPostCancellables.removeValue(forKey: observationId)?.cancel()
+      clientObjectPostCancellables[observationId] = observeRepository(
+        { $0.getClientObjectRelatedPostPublisher(clientObjectId: clientObjectId) }
+      ) { [weak self] post in
         self?.eventManager.emitClientObjectPostChanged(
           observationId: observationId,
           post: post.map { ClientObjectMappers.serializeOctopusPost($0) }
         )
       }
-    resolve(nil)
+      resolve(nil)
+    }
   }
 
   /// Tears down the observation started under `observationId`. Unknown ids are a no-op.
@@ -1422,8 +1523,10 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) -> Void {
-    clientObjectPostCancellables.removeValue(forKey: observationId)?.cancel()
-    resolve(nil)
+    DispatchQueue.main.async { [self] in
+      clientObjectPostCancellables.removeValue(forKey: observationId)?.cancel()
+      resolve(nil)
+    }
   }
 
   @objc(registerNavigateToClientObjectCallback:withRejecter:)
@@ -1462,18 +1565,20 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   }
 
   deinit {
-    cleanup()
+    ssoAuthenticator?.endSession {}
+    DispatchQueue.main.async { [uiManager] in uiManager.cleanup {} }
   }
 
-  private func cleanup() {
+  @MainActor private func cleanup(completion: @escaping () -> Void = {}) {
     cancellables.removeAll()
     communityDataCancellable?.cancel()
     communityDataCancellable = nil
     // Parity wave — client-object bridge
     clientObjectPostCancellables.values.forEach { $0.cancel() }
     clientObjectPostCancellables.removeAll()
-    uiManager.cleanup()
+    observationSDK.send(nil)
     octopusSDK = nil
+    uiManager.cleanup(completion: completion)
   }
   
   private func startObservingReactiveEvents() {
@@ -1546,7 +1651,7 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
         self.eventManager.emitGroupsChanged(groups: octopus.groups)
         self.eventManager.emitConnectionStateChanged(profile: octopus.profile)
       }
-      resolve(nil)
+      resolve(self.octopusSDK != nil)
     }
   }
   
@@ -1611,7 +1716,10 @@ class OctopusReactNativeSdk: NSObject, RCTBridgeModule {
   }
 
   @objc func invalidate() {
-    cleanup()
+    DispatchQueue.main.async {
+      self.ssoAuthenticator = nil
+      self.cleanup()
+    }
   }
   
   // MARK: - Event Listener Support for NativeEventEmitter

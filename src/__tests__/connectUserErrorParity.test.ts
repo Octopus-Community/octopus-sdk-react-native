@@ -969,6 +969,31 @@ describe('the timeout is applied, not merely declared', () => {
     expect(iosSettle).toMatch(/timeoutTask\??\.cancel\(/);
   });
 
+  it('fences native sign-in and token registration against logout on iOS', () => {
+    const connect = extractBody(iosSource, /func\s+connectUser\s*\(/);
+    expect(connect).toMatch(/generation == self\.generation/);
+    expect(connect).toMatch(/try await octopus\.connectUser/);
+    const end = extractBody(iosSource, /func\s+endSession\s*\(/);
+    expect(end).toMatch(/sessionGeneration \+= 1/);
+    expect(iosDisconnect).toMatch(/endSession/);
+    expect(iosDisconnect).toMatch(/try await octopus\.disconnectUser\(\)/);
+    const register = extractBody(
+      iosSource,
+      /func\s+storePendingTokenRequest\s*\(/
+    );
+    expect(register).toMatch(/guard generation == sessionGeneration/);
+  });
+
+  it.each(['reset', 'stop', 'switchCommunity'])(
+    'invalidates old iOS sign-ins before the native %s transition',
+    (method) => {
+      const bridge = readFile('ios/OctopusReactNativeSdk.swift');
+      const body = extractBody(bridge, new RegExp(`func\\s+${method}\\s*\\(`));
+      expect(body).toMatch(/let operation = endSSOSession/);
+      expect(body).toMatch(/try await operation\.value/);
+    }
+  );
+
   it('settles the requests still pending when the user disconnects', () => {
     // Logout must keep the documented rejection code even when it cancels the entire
     // sign-in scope, before the token-provider continuation can resume.
@@ -982,8 +1007,10 @@ describe('the timeout is applied, not merely declared', () => {
         /\bpendingTokenRequests\b/
       )
     ).toBe(true);
-    expect(iosDisconnect).toContain('takeAllPendingTokenRequests');
-    expect(iosDisconnect).toContain('CancellationError');
+    expect(iosDisconnect).toContain('endSession');
+    const end = extractBody(iosSource, /func\s+endSession\s*\(/);
+    expect(end).toContain('takeAllPendingTokenRequests');
+    expect(end).toContain('CancellationError');
     expect(stripComments(iosSource)).toMatch(
       /underlyingError\s+is\s+CancellationError\s*\{\s*code\s*=\s*"TOKEN_REQUEST_CANCELLED"/
     );

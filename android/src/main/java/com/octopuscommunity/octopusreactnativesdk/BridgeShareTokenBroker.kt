@@ -53,6 +53,7 @@ object BridgeShareTokenBroker {
 
   private val pendingRequests = ConcurrentHashMap<String, PendingRequest>()
 
+  @Synchronized
   fun registerProvider() {
     isProviderRegistered = true
   }
@@ -62,18 +63,23 @@ object BridgeShareTokenBroker {
    * have their own lifetime and must not be interrupted by a global listener being removed.
    */
   fun unregisterProvider() {
-    isProviderRegistered = false
-    cancelRequests(tokenProviderId = null)
+    val requests = synchronized(this) {
+      isProviderRegistered = false
+      takeRequests(tokenProviderId = null)
+    }
+    requests.forEach { it.continuation.resume(null) }
   }
 
   /** Releases any unanswered requests belonging to a completed call (or the global signer). */
   fun cancelRequests(tokenProviderId: String?) {
-    for ((requestId, pending) in pendingRequests) {
-      if (pending.tokenProviderId == tokenProviderId) {
-        pendingRequests.remove(requestId)?.continuation?.resume(null)
-      }
-    }
+    val requests = synchronized(this) { takeRequests(tokenProviderId) }
+    requests.forEach { it.continuation.resume(null) }
   }
+
+  private fun takeRequests(tokenProviderId: String?): List<PendingRequest> =
+    pendingRequests.mapNotNull { (requestId, pending) ->
+      if (pending.tokenProviderId == tokenProviderId) pendingRequests.remove(requestId) else null
+    }
 
   /**
    * Uses the call's signer when [tokenProviderId] is provided, otherwise the global signer.
@@ -113,7 +119,18 @@ object BridgeShareTokenBroker {
     return try {
       withTimeout(TOKEN_REQUEST_TIMEOUT_MS) {
         suspendCancellableCoroutine { continuation ->
-          pendingRequests[requestId] = PendingRequest(continuation, tokenProviderId)
+          val registered = synchronized(this@BridgeShareTokenBroker) {
+            if (tokenProviderId == null && !isProviderRegistered) {
+              false
+            } else {
+              pendingRequests[requestId] = PendingRequest(continuation, tokenProviderId)
+              true
+            }
+          }
+          if (!registered) {
+            continuation.resume(null)
+            return@suspendCancellableCoroutine
+          }
           continuation.invokeOnCancellation { pendingRequests.remove(requestId) }
           emitter.emitBridgeShareTokenRequest(requestId, bridgeFingerprint, tokenProviderId)
         }

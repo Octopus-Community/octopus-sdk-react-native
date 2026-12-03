@@ -8,7 +8,7 @@ PODS:
   - hermes-engine (0.81.4):
     - hermes-engine/Pre-built (= 0.81.4)
   - hermes-engine/Pre-built (0.81.4)
-  - OctopusReactNativeSdk (1.16.0):
+  - OctopusReactNativeSdk (1.16.1):
     - boost
     - DoubleConversion
     - fast_float
@@ -2737,7 +2737,7 @@ SPEC CHECKSUMS:
   fmt: a40bb5bd0294ea969aaaba240a927bd33d878cdd
   glog: 5683914934d5b6e4240e497e0f4a3b42d1854183
   hermes-engine: 35c763d57c9832d0eef764316ca1c4d043581394
-  OctopusReactNativeSdk: 3ece264258d44607b9fb0517ec9d46b632be307c
+  OctopusReactNativeSdk: 91d5ba2c9dc28db0854aca13c645f58e60623db0
   RCT-Folly: 846fda9475e61ec7bcbf8a3fe81edfcaeb090669
   RCTDeprecation: c0ed3249a97243002615517dff789bf4666cf585
   RCTRequired: 58719f5124f9267b5f9649c08bf23d9aea845b23
@@ -2809,6 +2809,6 @@ SPEC CHECKSUMS:
   SocketRocket: d4aabe649be1e368d1318fdf28a022d714d65748
   Yoga: 9b30b783a17681321b52ac507a37219d7d795ace
 
-PODFILE CHECKSUM: 3e175c33bd0d2b6c23a803e23817ba369b2a2a12
+PODFILE CHECKSUM: f8ceb2a7def22e52906da941b9e9c0ca56ea2e2e
 
 COCOAPODS: 1.16.2

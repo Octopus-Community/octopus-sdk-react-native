@@ -3,9 +3,11 @@ package com.octopuscommunity.octopusreactnativesdk
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.layout.Box
@@ -63,11 +65,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.URI
-import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
-// Cache for loaded images to avoid reloading on recomposition
-private val imageCache = ConcurrentHashMap<String, Painter>()
+private data class ThemeImageKey(val uri: String, val width: Int, val height: Int)
+
+// The theme holds its visible painters separately. Only retain a bounded set for reuse.
+private val imageCache by lazy {
+  object : LruCache<ThemeImageKey, Bitmap>(4 * 1024 * 1024) {
+    override fun sizeOf(key: ThemeImageKey, value: Bitmap) = value.allocationByteCount
+  }
+}
 
 // Cache for drawable resources list to avoid repeated reflection
 private var cachedDrawableResources: List<String>? = null
@@ -224,7 +233,7 @@ internal fun OctopusContent(
     themeConfig?.logoSource?.let { logoSource ->
       val uri = logoSource.getString("uri")
       if (uri != null) {
-        logoPainter = loadImageFromUri(uri, context)
+        logoPainter = loadImageFromUri(uri, context, isLogo = true)
       } else {
         logoPainter = null
       }
@@ -249,7 +258,7 @@ internal fun OctopusContent(
       coroutineScope {
         for ((path, uri) in sources) {
           launch {
-            val painter = loadImageFromUri(uri, context) ?: return@launch
+            val painter = loadImageFromUri(uri, context, isLogo = false) ?: return@launch
             // Resumes on the effect's dispatcher (main), so this read-modify-write is never
             // interleaved with another icon's.
             iconPainters = iconPainters + (path to painter)
@@ -705,25 +714,27 @@ private fun createTextStyle(
   )
 }
 
-private suspend fun loadImageFromUri(uri: String, context: Context): Painter? {
-  // Check cache first
-  imageCache[uri]?.let { return it }
+internal suspend fun loadImageFromUri(uri: String, context: Context, isLogo: Boolean): Painter? {
+  val metrics = context.resources.displayMetrics
+  // A logo can span the app bar; icon slots are square. Allow 64 dp on the
+  // short edge (the SDK draws its app-bar logo at 32 dp).
+  val height = (64 * metrics.density).roundToInt().coerceAtLeast(1)
+  val width = if (isLogo) metrics.widthPixels.coerceAtLeast(height) else height
+  val key = ThemeImageKey(uri, width, height)
+  imageCache.get(key)?.let { return BitmapPainter(it.asImageBitmap()) }
 
   return withContext(Dispatchers.IO) {
     try {
-      val result = when {
-        // Network URLs - load directly
-        uri.startsWith("http://", ignoreCase = true) ||
-          uri.startsWith("https://", ignoreCase = true) -> {
-          loadFromNetwork(uri)
-        }
-        // Everything else - try as React Native asset
-        else -> {
-          loadReactNativeAsset(uri, context)
-        }
+      val bitmap = if (uri.startsWith("http://", ignoreCase = true) ||
+        uri.startsWith("https://", ignoreCase = true)) {
+        loadFromNetwork(uri, context, width, height)
+      } else {
+        loadReactNativeAsset(uri, context)
       }
-
-      result?.also { imageCache[uri] = it }
+      bitmap?.let {
+        imageCache.put(key, it)
+        BitmapPainter(it.asImageBitmap())
+      }
     } catch (e: Exception) {
       Log.w("OctopusActivity", "Failed to load image from URI: ${redactedUrlForLog(uri)} (${e.javaClass.simpleName})")
       null
@@ -731,16 +742,27 @@ private suspend fun loadImageFromUri(uri: String, context: Context): Painter? {
   }
 }
 
-private suspend fun loadFromNetwork(url: String): Painter? {
-  // See `fetchRemote`: timeouts, an overall deadline, and a disconnect on cancellation.
-  val painter = fetchRemote(url) { inputStream ->
-    BitmapFactory.decodeStream(inputStream)?.let { BitmapPainter(it.asImageBitmap()) }
+private suspend fun loadFromNetwork(url: String, context: Context, width: Int, height: Int): Bitmap? {
+  // Spool once: inspecting dimensions and decoding need separate passes, and
+  // the compressed body itself may be too large to buffer in host memory.
+  val bitmap = fetchRemote(url) { input ->
+    val file = File.createTempFile("octopus-theme-", null, context.cacheDir)
+    try {
+      file.outputStream().use { output -> input.copyTo(output) }
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(file.path, bounds)
+      val factor = maxOf(bounds.outWidth / width, bounds.outHeight / height, 1)
+      val options = BitmapFactory.Options().apply { inSampleSize = Integer.highestOneBit(factor) }
+      BitmapFactory.decodeFile(file.path, options)
+    } finally {
+      file.delete()
+    }
   }
-  if (painter == null) Log.w("OctopusActivity", "Failed to load image from network: ${redactedUrlForLog(url)}")
-  return painter
+  if (bitmap == null) Log.w("OctopusActivity", "Failed to load image from network: ${redactedUrlForLog(url)}")
+  return bitmap
 }
 
-private fun loadReactNativeAsset(assetName: String, context: Context): Painter? {
+private fun loadReactNativeAsset(assetName: String, context: Context): Bitmap? {
   return try {
     // First try: Direct drawable resource lookup (most common case)
     val drawableResult = loadFromDrawableResources(assetName, context)
@@ -756,7 +778,7 @@ private fun loadReactNativeAsset(assetName: String, context: Context): Painter? 
   }
 }
 
-private fun loadFromAssetsFolder(assetName: String, context: Context): Painter? {
+private fun loadFromAssetsFolder(assetName: String, context: Context): Bitmap? {
   // Check if assetName already has extension
   val hasExtension = assetName.contains(".")
   val extensions = if (hasExtension) listOf("") else listOf("png", "jpg", "jpeg", "webp")
@@ -780,7 +802,7 @@ private fun loadFromAssetsFolder(assetName: String, context: Context): Painter? 
         context.assets.open(path).use { inputStream ->
           val bitmap = BitmapFactory.decodeStream(inputStream)
           if (bitmap != null) {
-            return BitmapPainter(bitmap.asImageBitmap())
+            return bitmap
           }
         }
       } catch (e: Exception) {
@@ -792,7 +814,7 @@ private fun loadFromAssetsFolder(assetName: String, context: Context): Painter? 
   return null
 }
 
-private fun loadFromDrawableResources(assetName: String, context: Context): Painter? {
+private fun loadFromDrawableResources(assetName: String, context: Context): Bitmap? {
   return try {
     // Try exact match first
     val resourceId = context.resources.getIdentifier(
@@ -821,10 +843,9 @@ private fun loadFromDrawableResources(assetName: String, context: Context): Pain
   }
 }
 
-private fun loadBitmapFromResource(context: Context, resourceId: Int): Painter? {
+private fun loadBitmapFromResource(context: Context, resourceId: Int): Bitmap? {
   return try {
-    val bitmap = BitmapFactory.decodeResource(context.resources, resourceId)
-    bitmap?.let { BitmapPainter(it.asImageBitmap()) }
+    BitmapFactory.decodeResource(context.resources, resourceId)
   } catch (e: Exception) {
     null
   }

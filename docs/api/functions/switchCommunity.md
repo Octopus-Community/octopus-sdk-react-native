@@ -1,4 +1,4 @@
-[**@octopus-community/react-native v1.16.0**](../README.md)
+[**@octopus-community/react-native v1.16.1**](../README.md)
 
 ---
 
@@ -20,6 +20,10 @@ After this resolves, the user needs to be reconnected on the new community (e.g.
 it initialises it directly on the new community in that case, on both platforms
 including reactive events ([isInitialised](isInitialised.md)'s counterparts: notification counts,
 community-access state, SDK events all start emitting for the new community too).
+
+A warm switch waits for a fresh native state snapshot. When an older app binary cannot
+confirm that snapshot, listeners receive an empty profile, group list and connection state
+until the next native update. A confirmed cold start keeps values received during startup.
 
 **You must remount `<OctopusUIView>` after switching.** Change the `key` prop you pass
 to `<OctopusUIView>` (e.g. to the new community's API key) so React re-creates the

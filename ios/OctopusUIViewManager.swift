@@ -32,7 +32,27 @@ import UIKit
   /// React can rebind the JS handler on re-render without a remount.
   @objc var onBackRequested: RCTDirectEventBlock? = nil
 
-  private var hasEmbedded = false
+  // Keep the same SwiftUI tree when UIKit temporarily removes the host from its
+  // window (for example while presenting fullscreen). The parent must release its
+  // child then too: a React unmount can drop the container while its parent lives on.
+  private var hostingController: UIViewController?
+  var onAttach: (() -> Void)?
+
+  func attachHostingController(_ controller: UIViewController) {
+    hostingController = controller
+    onAttach?()
+    let parent = findViewController()
+    parent?.addChild(controller)
+    addSubview(controller.view)
+    controller.view.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      controller.view.topAnchor.constraint(equalTo: topAnchor),
+      controller.view.bottomAnchor.constraint(equalTo: bottomAnchor),
+      controller.view.leadingAnchor.constraint(equalTo: leadingAnchor),
+      controller.view.trailingAnchor.constraint(equalTo: trailingAnchor),
+    ])
+    if let parent { controller.didMove(toParent: parent) }
+  }
 
   /// Routes a successful publish from a root post editor to `onBackRequested`; see
   /// `routePublishToBackRequested(_:)`. Lives as long as the container.
@@ -43,7 +63,7 @@ import UIKit
   /// Used when the embedded view opens on the post editor (`initialScreen: createPost`) and
   /// the host owns the exit (`showBackButton` or `navBarLeadingAction`). The editor is then
   /// the root screen: the native SDK closes it after a publish through
-  /// `presentationMode.dismiss()`, which `OctopusEmbeddedHostingController` turns into a no-op
+  /// `presentationMode.dismiss()`, which `OctopusHostingController` turns into a no-op
   /// so it cannot dismiss or pop the host's controller. The host closes the screen instead,
   /// as it does for the back arrow — the same contract as the Android bridge. The SDK's
   /// `postCreated` event is still emitted to JS.
@@ -187,7 +207,18 @@ import UIKit
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
-    guard window != nil, !hasEmbedded else { return }
+    if window == nil {
+      hostingController?.willMove(toParent: nil)
+      hostingController?.view.removeFromSuperview()
+      hostingController?.removeFromParent()
+      return
+    }
+    if let hostingController {
+      if hostingController.view.superview !== self {
+        attachHostingController(hostingController)
+      }
+      return
+    }
     guard let bridge = bridge else { return }
 
     guard let module = bridge.module(for: OctopusReactNativeSdk.self) as? OctopusReactNativeSdk else {
@@ -210,7 +241,6 @@ import UIKit
       // Read at tap time, not captured now: React rebinds the block on every re-render.
       onBackTap: { [weak self] in self?.onBackRequested?([:]) }
     )
-    hasEmbedded = true
   }
 }
 
